@@ -486,6 +486,18 @@ function startEngine(): void {
       void finishImage(m).then(() => toUI(m));
       return;
     }
+    // Engine reports the adapter via gpu_status (gpu_name) but no active-backend field, so backend stays null.
+    if (m && m.type === 'gpu_status') {
+      toUI({ type: 'backend_status', adapter: typeof m.gpu_name === 'string' ? m.gpu_name : null, backend: null, vramTotalMb: typeof m.vram_total_mb === 'number' ? m.vram_total_mb : null });
+    }
+    // Vague load errors ("not downloaded yet", etc.) get the exact on-disk shard condition attached, copyable.
+    if (m && m.type === 'error' && typeof m.message === 'string' && /not downloaded|failed to load|could not load|load failed|GGUF|magic|shard/i.test(m.message)) {
+      const detail = downloads.damageReport();
+      if (detail) {
+        toUI({ ...m, detail: `Shard check:\n${detail}` });
+        return;
+      }
+    }
     if (m && m.type === 'error' && typeof m.message === 'string' && m.message.startsWith('model-damaged:')) {
       const model = m.message.slice(14);
       toUI({ ...m, message: 'A model file on your drive is damaged. Checking the files now; a repair download button appears here in a minute or two.' });

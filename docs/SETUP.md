@@ -74,3 +74,5 @@ Without that feature, every prefill route is `fallback`, whatever `LMX_CUDA` is 
 the effective `batch=` value. On 4 GiB, use `1` for single-stream runs and for A/B baselines, so
 that batch layout does not confound the route comparison. Raise it only after checking VRAM and
 RSS under real load.
+
+Windows CUDA build recipe (MSVC target, `dlltool` pitfall, glslang, deploy): see [BUILD_WINDOWS.md](BUILD_WINDOWS.md).

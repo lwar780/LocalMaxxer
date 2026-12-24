@@ -273,7 +273,13 @@ export class Downloads extends EventEmitter {
       const part = await size(path.join(this.dirOf(v), path.basename(f.path) + '.part'));
       if (part > 0) done += Math.min(part, f.bytes);
     }
-    const s = { ...this.base(v), done, status: (complete ? 'done' : done > 0 ? 'paused' : 'missing') as DlStatus, error: live?.status === 'error' ? live.error : null };
+    let damage: string | null = null;
+    if (!complete && live?.status !== 'error') {
+      const damaged = shardIssues(this.dirOf(v), v.files.map((f) => ({ file: path.basename(f.path), bytes: f.bytes }))).filter((i) => i.condition !== 'missing');
+      if (damaged.length > 0) damage = formatShardIssues(`${v.model}/${v.id}`, damaged);
+    }
+    const s = { ...this.base(v), done, status: (complete ? 'done' : done > 0 ? 'paused' : 'missing') as DlStatus, error: live?.status === 'error' ? live.error : damage };
+    if (damage) s.status = 'error';
     if (live?.status === 'error' && !complete) s.status = 'error';
     this.states.set(key(v), s);
     return s;
@@ -296,6 +302,16 @@ export class Downloads extends EventEmitter {
       this.emitState(await this.scan(v), true);
     }
     return bad;
+  }
+
+  /** Copyable text listing every damaged shard (not merely absent) across all variants. Empty when none. */
+  damageReport(): string {
+    const lines: string[] = [];
+    for (const v of this.all()) {
+      const damaged = shardIssues(this.dirOf(v), v.files.map((f) => ({ file: path.basename(f.path), bytes: f.bytes }))).filter((i) => i.condition !== 'missing');
+      if (damaged.length > 0) lines.push(formatShardIssues(`${v.model}/${v.id}`, damaged));
+    }
+    return lines.join('\n');
   }
 
   async list(): Promise<DlState[]> {
@@ -534,6 +550,78 @@ export function verifyShards(dir: string, files: LocalManifestFile[]): { missing
     if (actual !== f.bytes) sizeMismatch.push(f.file);
   }
   return { missing, sizeMismatch, ok: missing.length === 0 && sizeMismatch.length === 0 };
+}
+
+/** One concrete reason a shard is unusable. `missing` is absent from disk, not damage. */
+export type ShardCondition = 'missing' | 'size_mismatch' | 'truncated' | 'bad_magic' | 'bad_version';
+export interface ShardIssue {
+  file: string;
+  condition: ShardCondition;
+  detail: string;
+}
+
+const GGUF_MAGIC = 'GGUF';
+const GGUF_VERSIONS = [2, 3];
+
+/**
+ * Inspect one shard on disk: presence, size against the manifest, then (for `.gguf`) the 8-byte
+ * header magic and version. Returns null when the shard is usable. Reads at most 8 bytes. Sync.
+ */
+export function inspectShard(dir: string, file: string, expectedBytes: number): ShardIssue | null {
+  const p = path.join(dir, file);
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(p);
+  } catch {
+    return { file, condition: 'missing', detail: 'not on disk' };
+  }
+  if (!st.isFile()) return { file, condition: 'missing', detail: 'path exists but is not a regular file' };
+  if (st.size !== expectedBytes) {
+    return { file, condition: 'size_mismatch', detail: `size ${st.size} B on disk, manifest expects ${expectedBytes} B` };
+  }
+  if (!/\.gguf$/i.test(file)) return null;
+  let head = Buffer.alloc(8);
+  let n = 0;
+  try {
+    const fd = fs.openSync(p, 'r');
+    try {
+      n = fs.readSync(fd, head, 0, 8, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (e) {
+    return { file, condition: 'truncated', detail: `unreadable: ${(e as Error).message}` };
+  }
+  if (n < 8) return { file, condition: 'truncated', detail: `${n} B on disk; a GGUF header needs 8 B` };
+  const magic = head.toString('latin1', 0, 4);
+  if (magic !== GGUF_MAGIC) {
+    const shown = [...head.subarray(0, 4)].map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.')).join('');
+    return {
+      file,
+      condition: 'bad_magic',
+      detail: `first 4 bytes "${shown}" (hex ${head.subarray(0, 4).toString('hex')}), expected "GGUF"; not a GGUF file, or an HTML/error page saved as .gguf`,
+    };
+  }
+  const version = head.readUInt32LE(4);
+  if (!GGUF_VERSIONS.includes(version)) {
+    return { file, condition: 'bad_version', detail: `GGUF version ${version}, expected 2 or 3` };
+  }
+  return null;
+}
+
+/** Every shard in `files` that fails `inspectShard`, in manifest order. */
+export function shardIssues(dir: string, files: { file: string; bytes: number }[]): ShardIssue[] {
+  const out: ShardIssue[] = [];
+  for (const f of files) {
+    const issue = inspectShard(dir, f.file, f.bytes);
+    if (issue) out.push(issue);
+  }
+  return out;
+}
+
+/** Copyable one-line-per-shard text. */
+export function formatShardIssues(label: string, issues: ShardIssue[]): string {
+  return issues.map((i) => `${label}: ${i.file}: ${i.condition.replace('_', ' ')} - ${i.detail}`).join('\n');
 }
 
 /**

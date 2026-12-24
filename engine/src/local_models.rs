@@ -395,18 +395,32 @@ pub fn discover_local(models_dir: &Path) -> Vec<LocalVariant> {
 /// Read the first 8 bytes and check the GGUF magic and version (2 or 3). Returns the version.
 pub fn check_gguf_header(path: &Path) -> Result<u32, String> {
     let mut f = fs::File::open(path).map_err(|e| format!("cannot open: {e}"))?;
-    let mut head = [0u8; 8];
-    f.read_exact(&mut head)
-        .map_err(|_| "file is shorter than the 8-byte GGUF header".to_string())?;
+    let mut head = Vec::with_capacity(8);
+    (&mut f)
+        .take(8)
+        .read_to_end(&mut head)
+        .map_err(|e| format!("cannot read header: {e}"))?;
+    if head.len() < 8 {
+        return Err(format!(
+            "file is {} bytes, shorter than the 8-byte GGUF header (magic + version)",
+            head.len()
+        ));
+    }
     if &head[0..4] != GGUF_MAGIC {
-        return Err(
-            "missing GGUF magic (not a GGUF file, or an HTML/error page saved as .gguf)"
-                .to_string(),
-        );
+        let shown: String = head[0..4]
+            .iter()
+            .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
+            .collect();
+        return Err(format!(
+            "bad magic at offset 0: bytes are {:02x?} (\"{shown}\"), expected 47 47 55 46 (\"GGUF\"); not a GGUF file, or an HTML/error page saved as .gguf",
+            &head[0..4]
+        ));
     }
     let version = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
     if !GGUF_VERSIONS.contains(&version) {
-        return Err(format!("unsupported GGUF version {version}"));
+        return Err(format!(
+            "unsupported GGUF version {version} at offset 4: accepted versions are 2..=3"
+        ));
     }
     Ok(version)
 }
@@ -488,7 +502,10 @@ fn verify_variant(dir: &Path, v: &LocalVariant) -> ManifestReport {
         }
         files.push(c);
     }
-    problems.extend(split_problems(&v.files));
+    match pair_layout(&v.files) {
+        Ok(layout) => problems.extend(pair_problems(&layout)),
+        Err(e) => problems.push(format!("variant {}: {e}", v.id)),
+    }
     ManifestReport {
         dir: dir.to_path_buf(),
         files,
@@ -689,6 +706,98 @@ pub fn split_problems(names: &[String]) -> Vec<String> {
     out
 }
 
+// ---------- pair layout (main split set + optional companion shard) ----------
+
+/// Filename tags that mark an auxiliary companion shard, matched as whole alphanumeric tokens
+/// (e.g. `Model-Q8_0-ngram-00002-of-00002.gguf`). Companions keep their real name; nothing is renamed.
+pub const COMPANION_TAGS: [&str; 1] = ["ngram"];
+
+/// True for a `.gguf` file whose name carries a companion tag.
+pub fn is_companion_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    is_gguf_name(name)
+        && lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| COMPANION_TAGS.contains(&tok))
+}
+
+/// A variant's files split into its main shard set and at most one companion shard.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairLayout {
+    pub main: Vec<String>,
+    pub companion: Option<String>,
+}
+
+/// Split `files` into main shards and the optional companion. Fails when two companions are
+/// listed or when no main shard is present.
+pub fn pair_layout(files: &[String]) -> Result<PairLayout, String> {
+    let (comp, main): (Vec<&String>, Vec<&String>) = files.iter().partition(|f| is_companion_name(f));
+    if comp.len() > 1 {
+        let names: Vec<&str> = comp.iter().map(|s| s.as_str()).collect();
+        return Err(format!("more than one companion shard listed: {}", names.join(", ")));
+    }
+    if main.is_empty() {
+        return Err("no main shard listed; only companion files are present".to_string());
+    }
+    Ok(PairLayout {
+        main: main.into_iter().cloned().collect(),
+        companion: comp.first().map(|s| (*s).clone()),
+    })
+}
+
+/// Check a pair layout. With a split-named companion, the companion fills one slot of the main
+/// set's declared total, so main + companion must cover `1..=total` exactly once. Without one,
+/// the main set must be complete on its own.
+pub fn pair_problems(layout: &PairLayout) -> Vec<String> {
+    let Some(cname) = layout.companion.as_deref() else {
+        return split_problems(&layout.main);
+    };
+    let Some(cs) = parse_split_name(cname) else {
+        // Companion is a single standalone file: main set stands on its own.
+        return split_problems(&layout.main);
+    };
+    let mut out = Vec::new();
+    let mut idx = vec![cs.index];
+    for m in &layout.main {
+        match parse_split_name(m) {
+            Some(s) if s.total == cs.total => idx.push(s.index),
+            Some(s) => out.push(format!(
+                "{m} declares {} shards but companion {cname} declares {}",
+                s.total, cs.total
+            )),
+            None => out.push(format!(
+                "main shard {m} is not a split shard, but companion {cname} is one"
+            )),
+        }
+    }
+    idx.sort_unstable();
+    let dup = idx.windows(2).any(|w| w[0] == w[1]);
+    if dup {
+        out.push(format!(
+            "companion {cname} reuses a shard index already used by a main shard"
+        ));
+    }
+    let missing: Vec<String> = (1..=cs.total)
+        .filter(|i| idx.binary_search(i).is_err())
+        .map(|i| format!("{i:05}-of-{:05}", cs.total))
+        .collect();
+    if !missing.is_empty() {
+        out.push(format!(
+            "pair is incomplete: missing shard(s) {} (main {} + companion {cname})",
+            missing.join(", "),
+            layout.main.join(", ")
+        ));
+    }
+    out
+}
+
+impl LocalVariant {
+    /// Pair view of this variant's files: main shards plus optional companion.
+    pub fn pair(&self) -> Result<PairLayout, String> {
+        pair_layout(&self.files)
+    }
+}
+
 // ---------- SHA-256 (std-only) ----------
 
 const SHA256_K: [u32; 64] = [
@@ -804,7 +913,10 @@ pub fn scan_gguf_shards(dir: &Path, sha: bool) -> Result<Vec<ScannedShard>, Stri
     if names.is_empty() {
         return Err(format!("no .gguf files in {}", dir.display()));
     }
-    let problems = split_problems(&names);
+    let problems = match pair_layout(&names) {
+        Ok(layout) => pair_problems(&layout),
+        Err(e) => vec![e],
+    };
     if !problems.is_empty() {
         return Err(problems.join("; "));
     }
@@ -1067,5 +1179,120 @@ mod tests {
         assert!(e.contains("missing shard"), "{e}");
         let r = verify_manifest(&dir);
         assert!(r.problems.iter().any(|p| p.contains("is missing")), "{:?}", r.problems);
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    fn dir_with(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lmx-pair-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn gguf(len: usize) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.resize(len, 0);
+        b
+    }
+
+    const MAIN: &str = "Model-UD-IQ3_XXS-00001-of-00002.gguf";
+    const NGRAM: &str = "Model-Q8_0-ngram-00002-of-00002.gguf";
+
+    #[test]
+    fn companion_detected_by_token_not_substring() {
+        assert!(is_companion_name(NGRAM));
+        assert!(is_companion_name("x-NGRAM-q8.gguf"));
+        assert!(!is_companion_name(MAIN));
+        assert!(!is_companion_name("xngramx-00001-of-00002.gguf"));
+        assert!(!is_companion_name("Model-ngram.bin"));
+    }
+
+    #[test]
+    fn pair_layout_splits_main_and_companion() {
+        let files = vec![NGRAM.to_string(), MAIN.to_string()];
+        let l = pair_layout(&files).unwrap();
+        assert_eq!(l.main, vec![MAIN.to_string()]);
+        assert_eq!(l.companion.as_deref(), Some(NGRAM));
+        assert!(pair_problems(&l).is_empty());
+    }
+
+    #[test]
+    fn pair_layout_rejects_two_companions_and_no_main() {
+        let two = vec![MAIN.to_string(), NGRAM.to_string(), "b-ngram.gguf".to_string()];
+        assert!(pair_layout(&two).unwrap_err().contains("more than one companion"));
+        let only = vec![NGRAM.to_string()];
+        assert!(pair_layout(&only).unwrap_err().contains("no main shard"));
+    }
+
+    #[test]
+    fn pair_problems_flag_missing_and_mismatched_totals() {
+        let no_comp = PairLayout { main: vec![MAIN.to_string()], companion: None };
+        let p = pair_problems(&no_comp);
+        assert!(p.iter().any(|s| s.contains("missing shard(s) 00002-of-00002")), "{p:?}");
+        let wrong_total = PairLayout {
+            main: vec![MAIN.to_string()],
+            companion: Some("Model-Q8_0-ngram-00002-of-00003.gguf".to_string()),
+        };
+        let p = pair_problems(&wrong_total);
+        assert!(p.iter().any(|s| s.contains("declares 2 shards but companion")), "{p:?}");
+    }
+
+    #[test]
+    fn verify_accepts_inplace_pair_and_reports_magic_and_size() {
+        let root = dir_with("verify");
+        let dir = root.join("qwen").join("unsloth-UD-IQ3_XXS");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(MAIN), gguf(64)).unwrap();
+        fs::write(dir.join(NGRAM), gguf(48)).unwrap();
+        let manifest = format!(
+            r#"{{"files":[{{"file":"{MAIN}","bytes":64}},{{"file":"{NGRAM}","bytes":48}}]}}"#
+        );
+        fs::write(dir.join(MANIFEST_FILE), &manifest).unwrap();
+        let r = verify_manifest(&dir);
+        assert!(r.ok(), "{:?}", r.problems);
+        assert_eq!(r.expected_bytes, 112);
+
+        // Companion with wrong magic and a too-short companion: exact conditions surface.
+        let mut html = b"<html>".to_vec();
+        html.resize(48, b'.');
+        fs::write(dir.join(NGRAM), html).unwrap();
+        let r = verify_manifest(&dir);
+        assert!(r.problems.iter().any(|p| p.contains("bad magic at offset 0") && p.contains("\"<htm\"")), "{:?}", r.problems);
+
+        // A 3-byte companion fails the size check first (exact expected/actual in the message).
+        fs::write(dir.join(NGRAM), b"GGU").unwrap();
+        let r = verify_manifest(&dir);
+        assert!(r.problems.iter().any(|p| p.contains("is truncated") && p.contains("is 3 bytes, expected 48")), "{:?}", r.problems);
+        // Header-only check reports the short-header condition itself.
+        let short = dir.join("short-header.gguf");
+        fs::write(&short, b"GGU").unwrap();
+        let err = check_gguf_header(&short).unwrap_err();
+        assert!(err.contains("3 bytes, shorter than the 8-byte GGUF header"), "{err}");
+
+        let mut bad_ver = b"GGUF".to_vec();
+        bad_ver.extend_from_slice(&9u32.to_le_bytes());
+        bad_ver.resize(48, 0);
+        fs::write(dir.join(NGRAM), bad_ver).unwrap();
+        let r = verify_manifest(&dir);
+        assert!(r.problems.iter().any(|p| p.contains("unsupported GGUF version 9 at offset 4")), "{:?}", r.problems);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_parses_pair_and_variant_pair_view() {
+        let v = variant_from_manifest(
+            &format!(r#"{{"files":[{{"file":"{MAIN}","bytes":1}},{{"file":"{NGRAM}","bytes":2}}]}}"#),
+            "m",
+            "ud_iq3_xxs_ngram",
+        )
+        .unwrap();
+        assert_eq!(v.expected_sizes, vec![1, 2]);
+        let p = v.pair().unwrap();
+        assert_eq!(p.companion.as_deref(), Some(NGRAM));
     }
 }

@@ -3,7 +3,7 @@ use crate::os;
 use ash::vk;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, Once};
 use std::time::Instant;
 
 #[derive(Clone, Default)]
@@ -102,6 +102,7 @@ impl GpuInfo {
             .set("transfer_queue", self.has_transfer_only_queue)
             .set("kernel_path", self.kernel_path())
             .set("backend", self.backend_plan())
+            .set("active", selected_index() == Some(self.index))
     }
 }
 
@@ -346,10 +347,105 @@ pub fn status(gpu: Option<&GpuInfo>) -> GpuStatus {
     }
 }
 
+const VK_SCOPE: &str = "vulkan";
+static PROBE_LOG: Once = Once::new();
+static SELECTED: Mutex<Option<Selection>> = Mutex::new(None);
+
+/// The adapter Vulkan work is routed to, plus why it was chosen.
+#[derive(Clone)]
+pub struct Selection {
+    pub index: usize,
+    pub name: String,
+    pub reason: String,
+}
+
+pub fn selection() -> Option<Selection> {
+    SELECTED.lock().ok().and_then(|g| g.clone())
+}
+
+pub fn selected_index() -> Option<usize> {
+    selection().map(|s| s.index)
+}
+
+pub fn selected_name() -> Option<String> {
+    selection().map(|s| s.name)
+}
+
+fn set_selection(index: usize, name: &str, reason: &str) {
+    if let Ok(mut g) = SELECTED.lock() {
+        *g = Some(Selection { index, name: name.to_string(), reason: reason.to_string() });
+    }
+}
+
+fn kind(g: &GpuInfo) -> &'static str {
+    if g.discrete {
+        "discrete"
+    } else if g.integrated {
+        "integrated"
+    } else {
+        "other"
+    }
+}
+
+fn pick_reason(g: &GpuInfo) -> &'static str {
+    if g.discrete {
+        "discrete GPU preferred over integrated/other devices"
+    } else if g.integrated {
+        "no discrete GPU; integrated GPU is the best remaining candidate"
+    } else {
+        "no discrete or integrated GPU; other device type used"
+    }
+}
+
+/// Preference order over enumerated devices (indices into `gpus`): discrete, then integrated,
+/// then other; ties broken by larger VRAM, then by enumeration order (stable sort).
+fn preference_order(gpus: &[GpuInfo]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..gpus.len()).collect();
+    idx.sort_by_key(|&i| {
+        let g = &gpus[i];
+        let rank: u8 = if g.discrete {
+            0
+        } else if g.integrated {
+            1
+        } else {
+            2
+        };
+        (rank, std::cmp::Reverse(g.vram_bytes))
+    });
+    idx
+}
+
+fn log_candidates(gpus: &[GpuInfo]) {
+    if gpus.is_empty() {
+        crate::diaglog::log("warn", VK_SCOPE, "no Vulkan physical devices enumerated", Json::Null);
+        return;
+    }
+    for g in gpus {
+        crate::diaglog::log(
+            "info",
+            VK_SCOPE,
+            format!("candidate #{} {} [{}] vram {:.1} GiB driver {}", g.index, g.name, kind(g), g.vram_bytes as f64 / 1073741824.0, g.driver),
+            Json::Null,
+        );
+    }
+    let top = &gpus[0];
+    crate::diaglog::log("info", VK_SCOPE, format!("selected #{} {}: {}", top.index, top.name, pick_reason(top)), Json::Null);
+}
+
 pub fn probe() -> Result<Vec<GpuInfo>, String> {
-    let vkc = Vk::new()?;
-    let mut gpus: Vec<GpuInfo> = vkc.devices().into_iter().enumerate().map(|(i, pd)| probe_device(&vkc, pd, i)).collect();
-    gpus.sort_by(|a, b| b.discrete.cmp(&a.discrete).then(b.vram_bytes.cmp(&a.vram_bytes)));
+    let vkc = Vk::new().map_err(|e| {
+        crate::diaglog::log("warn", VK_SCOPE, format!("Vulkan init failed: {e}"), Json::Null);
+        e
+    })?;
+    let probed: Vec<GpuInfo> = vkc.devices().into_iter().enumerate().map(|(i, pd)| probe_device(&vkc, pd, i)).collect();
+    let order = preference_order(&probed);
+    let gpus: Vec<GpuInfo> = order.into_iter().map(|i| probed[i].clone()).collect();
+    PROBE_LOG.call_once(|| log_candidates(&gpus));
+    if selection().is_none() {
+        if let Some(top) = gpus.first() {
+            set_selection(top.index, &top.name, pick_reason(top));
+        }
+    }
     Ok(gpus)
 }
 
@@ -361,6 +457,8 @@ pub struct GpuBench {
     pub d2h_gbs: f64,
     pub h2d_queue: &'static str,
     pub buffer_mb: u64,
+    pub device_index: usize,
+    pub device_name: String,
 }
 
 impl GpuBench {
@@ -372,6 +470,8 @@ impl GpuBench {
             .set("d2h_gbs", self.d2h_gbs)
             .set("h2d_queue", self.h2d_queue)
             .set("buffer_mb", self.buffer_mb)
+            .set("device_index", self.device_index)
+            .set("device", &self.device_name)
     }
 }
 
@@ -390,10 +490,78 @@ fn find_mem_type(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::
     pick(avoid).or_else(|| pick(vk::MemoryPropertyFlags::empty()))
 }
 
+/// Smallest buffer the bench retries down to after an allocation failure.
+const MIN_BENCH_MB: u64 = 2;
+
+/// Why one bench attempt on a device failed. Only `Alloc` triggers a smaller-buffer retry.
+enum DevErr {
+    Create(String),
+    Alloc(String),
+    Run(String),
+}
+
+impl From<String> for DevErr {
+    fn from(e: String) -> Self {
+        DevErr::Run(e)
+    }
+}
+
+impl From<&str> for DevErr {
+    fn from(e: &str) -> Self {
+        DevErr::Run(e.to_string())
+    }
+}
+
+impl DevErr {
+    fn msg(&self) -> &str {
+        match self {
+            DevErr::Create(m) | DevErr::Alloc(m) | DevErr::Run(m) => m.as_str(),
+        }
+    }
+}
+
 pub fn bench(vkc: &Vk, gpu_index: usize, max_buffer_mb: u64) -> Result<GpuBench, String> {
     let inst = &vkc.instance;
     let pds = vkc.devices();
-    let pd = *pds.get(gpu_index).ok_or("GPU index out of range")?;
+    if gpu_index >= pds.len() {
+        return Err("GPU index out of range".into());
+    }
+    let infos: Vec<GpuInfo> = pds.iter().enumerate().map(|(i, &pd)| probe_device(vkc, pd, i)).collect();
+    // Requested device first, then the remaining devices in preference order (discrete > integrated > other).
+    let mut order = vec![gpu_index];
+    order.extend(preference_order(&infos).into_iter().filter(|&i| i != gpu_index));
+    let listing: Vec<String> = order.iter().map(|&i| format!("#{i} {}", infos[i].name)).collect();
+    crate::diaglog::log("info", VK_SCOPE, format!("bench device order: {}", listing.join(" > ")), Json::Null);
+
+    let mut failures: Vec<String> = Vec::new();
+    for &i in &order {
+        let name = infos[i].name.clone();
+        let mut mb = max_buffer_mb.clamp(MIN_BENCH_MB, 512);
+        loop {
+            match run_on_device(inst, pds[i], i, &name, mb) {
+                Ok(b) => {
+                    let reason = if i == gpu_index { "requested device passed bench" } else { "fallback: earlier device failed to create or run" };
+                    set_selection(i, &name, reason);
+                    crate::diaglog::log("info", VK_SCOPE, format!("bench ok on #{i} {name} with {} MiB buffers ({reason})", b.buffer_mb), Json::Null);
+                    return Ok(b);
+                }
+                Err(DevErr::Alloc(m)) if mb > MIN_BENCH_MB => {
+                    let next = (mb / 2).max(MIN_BENCH_MB);
+                    crate::diaglog::log("warn", VK_SCOPE, format!("allocation of {mb} MiB failed on #{i} {name}; retrying with {next} MiB: {m}"), Json::Null);
+                    mb = next;
+                }
+                Err(e) => {
+                    crate::diaglog::log("warn", VK_SCOPE, format!("bench failed on #{i} {name} at {mb} MiB: {}", e.msg()), Json::Null);
+                    failures.push(format!("#{i} {name}: {}", e.msg()));
+                    break;
+                }
+            }
+        }
+    }
+    Err(format!("no Vulkan device could run the bench: {}", failures.join("; ")))
+}
+
+fn run_on_device(inst: &ash::Instance, pd: vk::PhysicalDevice, index: usize, name: &str, buf_mb: u64) -> Result<GpuBench, DevErr> {
     let mem = unsafe { inst.get_physical_device_memory_properties(pd) };
     let fams = unsafe { inst.get_physical_device_queue_family_properties(pd) };
 
@@ -413,13 +581,13 @@ pub fn bench(vkc: &Vk, gpu_index: usize, max_buffer_mb: u64) -> Result<GpuBench,
         qcis.push(vk::DeviceQueueCreateInfo::default().queue_family_index(x).queue_priorities(&prio));
     }
     let dci = vk::DeviceCreateInfo::default().queue_create_infos(&qcis);
-    let dev = unsafe { inst.create_device(pd, &dci, None) }.map_err(|e| format!("vkCreateDevice failed: {e}"))?;
+    let dev = unsafe { inst.create_device(pd, &dci, None) }.map_err(|e| DevErr::Create(format!("vkCreateDevice failed: {e}")))?;
 
-    let result = (|| -> Result<GpuBench, String> {
+    let result = (|| -> Result<GpuBench, DevErr> {
         let families: Vec<u32> = std::iter::once(comp).chain(xfer).collect();
-        let size: u64 = max_buffer_mb.clamp(16, 512) << 20;
+        let size: u64 = buf_mb.clamp(MIN_BENCH_MB, 512) << 20;
 
-        let make = |props: vk::MemoryPropertyFlags, avoid: vk::MemoryPropertyFlags| -> Result<Buf, String> {
+        let make = |props: vk::MemoryPropertyFlags, avoid: vk::MemoryPropertyFlags| -> Result<Buf, DevErr> {
             let mut bci = vk::BufferCreateInfo::default()
                 .size(size)
                 .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST);
@@ -432,7 +600,13 @@ pub fn bench(vkc: &Vk, gpu_index: usize, max_buffer_mb: u64) -> Result<GpuBench,
             let req = unsafe { dev.get_buffer_memory_requirements(buf) };
             let ti = find_mem_type(&mem, req.memory_type_bits, props, avoid).ok_or("no suitable memory type")?;
             let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ti);
-            let m = unsafe { dev.allocate_memory(&ai, None) }.map_err(|e| format!("allocate_memory ({} MB): {e}", size >> 20))?;
+            let m = match unsafe { dev.allocate_memory(&ai, None) } {
+                Ok(m) => m,
+                Err(e) => {
+                    unsafe { dev.destroy_buffer(buf, None) };
+                    return Err(DevErr::Alloc(format!("allocate_memory ({} MB) on #{index} {name}: {e}", size >> 20)));
+                }
+            };
             unsafe { dev.bind_buffer_memory(buf, m, 0) }.map_err(|e| format!("bind_buffer_memory: {e}"))?;
             Ok(Buf { buf, mem: m })
         };
@@ -518,9 +692,11 @@ pub fn bench(vkc: &Vk, gpu_index: usize, max_buffer_mb: u64) -> Result<GpuBench,
             d2h_gbs: d2h,
             h2d_queue: if xfer.is_some() { "dma" } else { "compute" },
             buffer_mb: size >> 20,
+            device_index: index,
+            device_name: name.to_string(),
         })
     })();
-
     unsafe { dev.destroy_device(None) };
+
     result
 }

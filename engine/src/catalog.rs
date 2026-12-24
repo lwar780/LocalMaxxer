@@ -40,6 +40,9 @@ pub struct Variant {
     pub download_gb: f64,
     pub dir: &'static str,
     pub quality: u8,
+    /// Companion shard tag (e.g. "ngram"): the variant's dir holds a main shard set plus one
+    /// companion GGUF carrying this tag in its filename. None = plain single set.
+    pub companion: Option<&'static str>,
 }
 
 pub const MODELS: &[ModelSpec] = &[
@@ -68,10 +71,11 @@ pub const MODELS: &[ModelSpec] = &[
         kv_kb_per_token: 11.5,
         max_context: 1 << 20,
         variants: &[
-            Variant { id: "q4_k_m", label: "Standard 4-bit", note: "Q4_K_M from ggml-org", expert_bpw: 4.5, body_bpw: 8.7, download_gb: 32.9, dir: "ggml-org-Q4_K_M", quality: 3 },
-            Variant { id: "ud_iq2_xxs", label: "Compact 2-bit", note: "UD-IQ2_XXS from Unsloth, made for 16 GB RAM", expert_bpw: 2.31, body_bpw: 8.5, download_gb: 23.4, dir: "unsloth-UD-IQ2_XXS", quality: 1 },
-            Variant { id: "ud_q5_k_m", label: "High 5-bit", note: "UD-Q5_K_M from Unsloth, made for 32 GB RAM", expert_bpw: 5.6, body_bpw: 8.5, download_gb: 42.4, dir: "unsloth-UD-Q5_K_M", quality: 4 },
-            Variant { id: "q8_0", label: "Near-lossless 8-bit", note: "Q8_0 from ggml-org, made for 64 GB RAM", expert_bpw: 8.5, body_bpw: 8.5, download_gb: 49.0, dir: "ggml-org-Q8_0", quality: 5 },
+            Variant { id: "q4_k_m", label: "Standard 4-bit", note: "Q4_K_M from ggml-org", expert_bpw: 4.5, body_bpw: 8.7, download_gb: 32.9, dir: "ggml-org-Q4_K_M", quality: 3, companion: None },
+            Variant { id: "ud_iq2_xxs", label: "Compact 2-bit", note: "UD-IQ2_XXS from Unsloth, made for 16 GB RAM", expert_bpw: 2.31, body_bpw: 8.5, download_gb: 23.4, dir: "unsloth-UD-IQ2_XXS", quality: 1, companion: None },
+            Variant { id: "ud_q5_k_m", label: "High 5-bit", note: "UD-Q5_K_M from Unsloth, made for 32 GB RAM", expert_bpw: 5.6, body_bpw: 8.5, download_gb: 42.4, dir: "unsloth-UD-Q5_K_M", quality: 4, companion: None },
+            Variant { id: "ud_iq3_xxs_ngram", label: "3-bit + n-gram", note: "UD-IQ3_XXS main shard plus Q8_0 n-gram companion, one variant", expert_bpw: 3.06, body_bpw: 8.5, download_gb: 0.0, dir: "unsloth-UD-IQ3_XXS", quality: 2, companion: Some("ngram") },
+            Variant { id: "q8_0", label: "Near-lossless 8-bit", note: "Q8_0 from ggml-org, made for 64 GB RAM", expert_bpw: 8.5, body_bpw: 8.5, download_gb: 49.0, dir: "ggml-org-Q8_0", quality: 5, companion: None },
         ],
     },
     ModelSpec {
@@ -240,5 +244,27 @@ fn parse_variant(j: &Json) -> Result<Variant, String> {
         download_gb: j.num_of("download_gb").unwrap_or(0.0),
         dir: leak(dir),
         quality: j.num_of("quality").unwrap_or(0.0).clamp(0.0, 255.0) as u8,
+        companion: j.str_of("companion").filter(|s| !s.is_empty()).map(leak),
     })
+}
+
+#[cfg(test)]
+mod pair_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn external_catalog_pair_variant_carries_companion() {
+        let text = r#"[{"id":"qwen4-35b-a3b","variants":[{"id":"pair3","dir":"unsloth-UD-IQ3_XXS","companion":"ngram"},{"id":"plain","dir":"x"}]}]"#;
+        let models = parse_external(text).unwrap();
+        let v = models[0].variants;
+        assert_eq!(v[0].companion, Some("ngram"));
+        assert_eq!(v[1].companion, None);
+    }
+
+    #[test]
+    fn builtin_iq3_pair_entry_present() {
+        let m = MODELS.iter().find(|m| m.id == "qwen4-35b-a3b").unwrap();
+        let v = m.variants.iter().find(|v| v.id == "ud_iq3_xxs_ngram").unwrap();
+        assert_eq!((v.dir, v.companion), ("unsloth-UD-IQ3_XXS", Some("ngram")));
+    }
 }
