@@ -1051,6 +1051,25 @@ pub fn prefill_gemm_first(
     fallback(c)
 }
 
+static MULTIROW_NOTED: AtomicBool = AtomicBool::new(false);
+
+/// `model::Model::dense_prefill_mm` needs a multi-row batch, and the CPU prefill path
+/// (`run`, no GPU model) feeds one token per forward. So the CUDA dense route cannot take
+/// effect there. This only logs, once per process, and changes no behavior. Scope `cuda_model`.
+fn note_multirow_unavailable(plan: &PrefillPlan) {
+    if plan.route != PrefillRoute::Cuda {
+        return;
+    }
+    if !MULTIROW_NOTED.swap(true, Ordering::Relaxed) {
+        diaglog::log(
+            "info",
+            "cuda_model",
+            "multi-row prefill not available: CPU prefill is per-token, dense_prefill_mm not called",
+            Json::Null,
+        );
+    }
+}
+
 #[cfg(test)]
 mod cuda_prefill_tests {
     use super::*;
@@ -1726,6 +1745,9 @@ impl<'a> Job<'a> {
                 // (gmodel.rs forward_batch). Dense GEMMs should go through `prefill_gemm_first`
                 // with `engine.prefill` once gmodel.rs exposes a GEMM-level hook. Skipped: the
                 // per-GEMM CUDA route (see `plan_prefill`). Scope: `cuda_prefill`.
+                if gpu.is_none() {
+                    note_multirow_unavailable(&engine.prefill);
+                }
                 run(gpu, &engine.model, &mut self.cpu, &self.ids[a..b], false, PREFILL_SWAPS_PER_TOKEN * (b - a));
             }
             Some(Pre::Base) => {

@@ -176,6 +176,7 @@ pub struct GpuModel {
     /// buffers are the fields above (see `activate` and `SeqBank`).
     seq_banks: Vec<Option<SeqBank>>,
     cur_bank: usize,
+    xcache: Option<crate::runtime::ExpertRamCache>,
 }
 
 struct RawPtr(*mut u8);
@@ -794,6 +795,7 @@ impl GpuModel {
             streamed: 0,
             seq_banks,
             cur_bank: 0,
+            xcache: crate::runtime::expert_cache_from_env(),
         };
         gm.pick_head()?;
         if gpu_exp && n > 0 {
@@ -1958,7 +1960,8 @@ impl GpuModel {
         let bytes: Vec<&[u8]> = picks.iter().map(|p| p.0).chain(ahead.iter().copied()).flat_map(|k| cpu.expert_bytes(k / ne, k % ne)).collect();
         crate::os::prefetch(&bytes);
         for &(key, slot) in &picks {
-            let parts = cpu.expert_bytes(key / ne, key % ne);
+            let blob = self.expert_blob(&cpu, key / ne, key % ne)?;
+            let parts = Self::expert_parts(&blob, &cpu, key / ne, key % ne);
             let (_, buf, off) = self.slots[slot];
             self.g.stage(buf, off, &parts)?;
             self.owner[slot] = Some(key);
@@ -1969,6 +1972,29 @@ impl GpuModel {
             crate::os::release(&cpu.expert_bytes(key / ne, key % ne));
         }
         Ok(picks.len())
+    }
+
+    /// Expert blob via the RAM cache; `None` when the cache is disabled (direct mmap load).
+    fn expert_blob(&mut self, cpu: &Model, l: usize, e: usize) -> Result<Option<Arc<[u8]>>, String> {
+        let Some(cache) = self.xcache.as_mut() else { return Ok(None) };
+        cache
+            .get_or_load((l as u32, e as u32), || {
+                let parts = cpu.expert_bytes(l, e);
+                let mut blob = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+                for p in parts {
+                    blob.extend_from_slice(p);
+                }
+                Ok(Arc::from(blob))
+            })
+            .map(Some)
+    }
+
+    /// Parts to stage for one expert: the cached blob as one contiguous part, or the mmap parts.
+    fn expert_parts<'a>(blob: &'a Option<Arc<[u8]>>, cpu: &'a Model, l: usize, e: usize) -> Vec<&'a [u8]> {
+        match blob {
+            Some(b) => vec![&b[..]],
+            None => cpu.expert_bytes(l, e).to_vec(),
+        }
     }
 
     pub fn take_stats(&mut self, tokens: usize) -> String {
@@ -2054,7 +2080,8 @@ impl GpuModel {
                     vs
                 }
             };
-            let parts = cpu.expert_bytes(key / ne, key % ne);
+            let blob = self.expert_blob(&cpu, key / ne, key % ne)?;
+            let parts = Self::expert_parts(&blob, &cpu, key / ne, key % ne);
             let (_, buf, off) = self.slots[slot];
             self.g.stage(buf, off, &parts)?;
             self.owner[slot] = Some(key);
@@ -2104,10 +2131,11 @@ impl GpuModel {
                 }
                 let dst = RawPtr(sptr);
                 let cpu2 = Arc::clone(&cpu);
+                let blobs: Vec<Option<Arc<[u8]>>> = heavy.iter().map(|&(_, e)| self.expert_blob(&cpu, l, e)).collect::<Result<_, String>>()?;
                 crate::pool::get().run(heavy.len(), |k| {
                     let e = heavy[k].1;
                     let mut off = k * slot_bytes;
-                    for part in cpu2.expert_bytes(l, e) {
+                    for part in Self::expert_parts(&blobs[k], &cpu2, l, e) {
                         unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), dst.at(off), part.len()) };
                         off += part.len();
                     }
@@ -2297,6 +2325,12 @@ impl GpuModel {
         let t0 = Instant::now();
         let r = self.forward_inner(sess, toks, want_logits);
         self.t_fwd += t0.elapsed().as_secs_f64();
+        // One decode step ends with logits requested: flush this step's expert-cache stats.
+        if want_logits {
+            if let Some(c) = self.xcache.as_mut() {
+                let _ = c.take_decode_stats();
+            }
+        }
         r
     }
 
