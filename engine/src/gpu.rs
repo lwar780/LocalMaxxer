@@ -64,6 +64,90 @@ pub fn vram_budget_cap(full: u64) -> u64 {
     }
 }
 
+/// Headroom kept free below the probed device-local budget (bytes).
+const VRAM_CLAMP_MARGIN: u64 = 256 << 20;
+/// Lowest usable planning budget after a clamp (bytes).
+const VRAM_CLAMP_FLOOR: u64 = 256 << 20;
+/// Heap usage (percent of heap size) at probe time above which the budget is clamped.
+const VRAM_CLAMP_HIGH_PCT: u64 = 75;
+
+/// Planning budget after clamping against live heap usage; 0 = no clamp was applied.
+static CLAMPED_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Device indices whose vkCreateDevice returned VK_ERROR_INITIALIZATION_FAILED (-3); not retryable.
+static DEAD_DEVICES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// The VRAM budget clamped against live heap usage at probe time, or `None` when no clamp applied.
+/// runtime.rs reads this to size planning; it is never larger than the raw heap size.
+pub fn clamped_vram_budget() -> Option<u64> {
+    match CLAMPED_BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        b => Some(b),
+    }
+}
+
+/// Clamp math: when `used * 100 >= heap * VRAM_CLAMP_HIGH_PCT`, the budget is
+/// `max(heap - used - VRAM_CLAMP_MARGIN, VRAM_CLAMP_FLOOR)`; otherwise no clamp (`None`).
+pub fn clamp_vram_budget(heap: u64, used: u64) -> Option<u64> {
+    if heap == 0 || used.saturating_mul(100) < heap.saturating_mul(VRAM_CLAMP_HIGH_PCT) {
+        return None;
+    }
+    let free = heap.saturating_sub(used);
+    Some(free.saturating_sub(VRAM_CLAMP_MARGIN).max(VRAM_CLAMP_FLOOR))
+}
+
+/// Whether a device index was marked dead (VK_ERROR_INITIALIZATION_FAILED) earlier in this process.
+pub fn device_dead(index: usize) -> bool {
+    DEAD_DEVICES.lock().map(|d| d.contains(&index)).unwrap_or(false)
+}
+
+fn mark_device_dead(index: usize) {
+    if let Ok(mut d) = DEAD_DEVICES.lock() {
+        if !d.contains(&index) {
+            d.push(index);
+        }
+    }
+}
+
+/// Probes the largest device-local heap via VK_EXT_memory_budget and clamps the planning budget when
+/// heap usage is already high. Logs the clamp under VK_ALLOC_SCOPE.
+fn probe_device_local_budget(inst: &ash::Instance, pd: vk::PhysicalDevice, mem: &vk::PhysicalDeviceMemoryProperties, budget_ext: bool, label: &str) {
+    let heaps = &mem.memory_heaps[..mem.memory_heap_count as usize];
+    let Some((h, heap)) = heaps
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .max_by_key(|(_, h)| h.size)
+    else {
+        return;
+    };
+    if !budget_ext {
+        return;
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    {
+        let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { inst.get_physical_device_memory_properties2(pd, &mut props2) };
+    }
+    let used = budget.heap_usage[h];
+    if let Some(clamped) = clamp_vram_budget(heap.size, used) {
+        CLAMPED_BUDGET.store(clamped, std::sync::atomic::Ordering::Relaxed);
+        crate::diaglog::log(
+            "warn",
+            VK_ALLOC_SCOPE,
+            format!(
+                "planning VRAM budget clamped for {label}: heap {} of {:.2} MiB, in use {:.2} MiB at probe; budget {:.2} MiB = heap - used - {} MiB margin (floor {} MiB)",
+                h,
+                heap.size as f64 / 1048576.0,
+                used as f64 / 1048576.0,
+                clamped as f64 / 1048576.0,
+                VRAM_CLAMP_MARGIN >> 20,
+                VRAM_CLAMP_FLOOR >> 20
+            ),
+            crate::json::Json::obj().set("heap", h as u64).set("heap_bytes", heap.size).set("used_bytes", used).set("budget_bytes", clamped),
+        );
+    }
+}
+
 // Max-speed scheduling (tuner knob `max-speed`). It only changes how often the CPU waits on the GPU.
 // It never changes which kernels run or what they read and write, so outputs are bit-identical.
 // 0 = unset (fall back to the environment), 1 = forced off, 2 = forced on.
@@ -199,6 +283,9 @@ fn find_type(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::Memo
 
 impl Gpu {
     pub fn new(index: usize) -> Result<Gpu, String> {
+        if device_dead(index) {
+            return Err(format!("GPU #{index} is marked DEAD earlier in this process (VK_ERROR_INITIALIZATION_FAILED is not retryable); skipping vkCreateDevice"));
+        }
         let vkc = Vk::new().map_err(|e| format!("instance step failed before GPU #{index} was selected (Vulkan instance/loader): {e}"))?;
         let devices = vkc.devices();
         let pd = *devices.get(index).ok_or_else(|| format!("GPU #{index} not found: the Vulkan instance enumerates {} physical device(s)", devices.len()))?;
@@ -220,6 +307,7 @@ impl Gpu {
         let exts = unsafe { inst.enumerate_device_extension_properties(pd) }.unwrap_or_default();
         let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().map(|c| c == n).unwrap_or(false));
         let coherent_amd = has_ext(vk::AMD_DEVICE_COHERENT_MEMORY_NAME);
+        let budget_ext = has_ext(c"VK_EXT_memory_budget");
         let mut fcoh = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default().device_coherent_memory(true);
         let dot8 = {
             let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -240,6 +328,9 @@ impl Gpu {
         if coherent_amd {
             ext_names.push(vk::AMD_DEVICE_COHERENT_MEMORY_NAME.as_ptr());
         }
+        if budget_ext {
+            ext_names.push(c"VK_EXT_memory_budget".as_ptr());
+        }
         if has_ext(c"VK_KHR_portability_subset") {
             ext_names.push(c"VK_KHR_portability_subset".as_ptr());
         }
@@ -248,11 +339,26 @@ impl Gpu {
             dci = dci.enabled_extension_names(&ext_names);
         }
         let n_ext = ext_names.len();
-        let dev = unsafe { inst.create_device(pd, &dci, None) }.map_err(|e| {
-            format!("{label}: vkCreateDevice failed (instance ok; queue family {qfam}, {n_ext} device extension(s), dot8 {dot8}, coherent_amd {coherent_amd}): {e:?} (VkResult {})", e.as_raw())
-        })?;
+        let dev = match unsafe { inst.create_device(pd, &dci, None) } {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = format!("{label}: vkCreateDevice failed (instance ok; queue family {qfam}, {n_ext} device extension(s), dot8 {dot8}, coherent_amd {coherent_amd}): {e:?} (VkResult {})", e.as_raw());
+                if e == vk::Result::ERROR_INITIALIZATION_FAILED {
+                    mark_device_dead(index);
+                    crate::diaglog::log(
+                        "error",
+                        VK_ALLOC_SCOPE,
+                        format!("{label}: DEVICE DEAD: vkCreateDevice returned VK_ERROR_INITIALIZATION_FAILED (-3). This is not retryable; the device is marked dead and the fallback chain must move to the next device now."),
+                        crate::json::Json::obj().set("device", index as u64).set("vk_result", e.as_raw() as i64).set("retryable", false),
+                    );
+                    return Err(format!("DEVICE DEAD (not retryable): {msg}"));
+                }
+                return Err(msg);
+            }
+        };
         let queue = unsafe { dev.get_device_queue(qfam, 0) };
         let mem = unsafe { inst.get_physical_device_memory_properties(pd) };
+        probe_device_local_budget(inst, pd, &mem, budget_ext, &label);
         let fail = |step: &str, e: vk::Result| format!("{label}: {step} failed after vkCreateDevice succeeded: {e:?} (VkResult {})", e.as_raw());
         let pool = unsafe { dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.map_err(|e| fail("vkCreateCommandPool", e))?;
         let cbs = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(2)) }.map_err(|e| fail("vkAllocateCommandBuffers", e))?;

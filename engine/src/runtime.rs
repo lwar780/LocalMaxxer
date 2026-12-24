@@ -640,6 +640,32 @@ fn gpu_entry() -> Result<(usize, u64), (OffloadMode, String)> {
     }
 }
 
+/// Honest free device-local VRAM on the primary GPU: usable heap minus driver-reported use, capped by
+/// `LMX_VRAM_CAP_MB`. `None` when the driver does not report usage.
+fn honest_free_vram() -> Option<u64> {
+    if let Some(clamped) = crate::gpu::clamped_vram_budget() {
+        return Some(clamped);
+    }
+    let probe = crate::hw::probe();
+    let g = probe.primary_gpu()?;
+    let used = g.vram_used_bytes?;
+    Some(crate::gpu::vram_budget_cap(g.usable_vram_bytes().saturating_sub(used)))
+}
+
+/// Skips the GPU load attempts when honest free VRAM is below the minimum viable floor. `Some(reason)`
+/// means skip; it is logged under `partial_offload` so the caller can drop straight to degraded mode.
+fn preflight_skip(floor: u64) -> Option<String> {
+    let free = honest_free_vram()?;
+    if free >= floor {
+        return None;
+    }
+    let cap = crate::gpu::vram_cap_bytes();
+    let cap_note = if cap > 0 { format!(", {}={} MiB", crate::gpu::VRAM_CAP_ENV, cap >> 20) } else { String::new() };
+    let reason = format!("honest free VRAM {:.2} GB below minimum viable {:.2} GB{cap_note}; skipped GPU load attempts", free as f64 / 1e9, floor as f64 / 1e9);
+    diaglog::log("warn", OFFLOAD_SCOPE, format!("preflight: {reason}"), Json::obj().set("free_vram_gb", free as f64 / 1e9).set("min_viable_vram_gb", floor as f64 / 1e9));
+    Some(reason)
+}
+
 /// The expert-cache cut to try after a failed GPU load, or `None` when the attempt limit is reached
 /// or the next budget would fall below `floor`. `attempts` counts the load just made.
 fn next_cut(full: u64, cut: u64, attempts: usize, floor: u64) -> Option<u64> {
@@ -763,9 +789,12 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
     let floor = min_viable_vram(&model, context);
     let (gpu, active, offload) = match gpu_entry() {
         Err((mode, reason)) => (None, false, OffloadPlan { mode, reason, min_viable_vram: floor }),
-        Ok(dev) => match load_vulkan(&model, dev, tdir.as_deref(), context, &usage_path, floor) {
-            Ok((st, act)) => (Some(st), act, OffloadPlan { mode: OffloadMode::Vulkan, reason: "weights resident in VRAM".to_string(), min_viable_vram: floor }),
-            Err(reason) => (None, false, OffloadPlan { mode: OffloadMode::PartialOffload, reason, min_viable_vram: floor }),
+        Ok(dev) => match preflight_skip(floor) {
+            Some(reason) => (None, false, OffloadPlan { mode: OffloadMode::PartialOffload, reason, min_viable_vram: floor }),
+            None => match load_vulkan(&model, dev, tdir.as_deref(), context, &usage_path, floor) {
+                Ok((st, act)) => (Some(st), act, OffloadPlan { mode: OffloadMode::Vulkan, reason: "weights resident in VRAM".to_string(), min_viable_vram: floor }),
+                Err(reason) => (None, false, OffloadPlan { mode: OffloadMode::PartialOffload, reason, min_viable_vram: floor }),
+            },
         },
     };
     let seq_cap = gpu.as_ref().map(|st| st.model.bank_count()).unwrap_or_else(max_batch);
