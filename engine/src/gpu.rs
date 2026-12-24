@@ -20,8 +20,49 @@ enum Mem {
     Mailbox,
 }
 
+impl Mem {
+    fn label(self) -> &'static str {
+        match self {
+            Mem::Device => "device-local",
+            Mem::Upload => "upload (host-visible)",
+            Mem::Readback => "readback (host-visible)",
+            Mem::Mailbox => "mailbox (host-visible)",
+        }
+    }
+}
+
 const ARENA_CHUNK: u64 = 1 << 30;
 const STAGING: u64 = 64 << 20;
+
+/// Diaglog scope for every device-allocation failure and split: `vulkan_alloc`.
+pub const VK_ALLOC_SCOPE: &str = "vulkan_alloc";
+/// Env knob: cap on total device-local allocations, in MiB. Unset, empty, 0, or unparseable means auto (no cap).
+pub const VRAM_CAP_ENV: &str = "LMX_VRAM_CAP_MB";
+static VRAM_CAP: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| match std::env::var(VRAM_CAP_ENV) {
+    Err(_) => 0,
+    Ok(v) if v.trim().is_empty() => 0,
+    Ok(v) => match v.trim().parse::<u64>() {
+        Ok(mb) => mb.saturating_mul(1 << 20),
+        Err(_) => {
+            crate::diaglog::log("warn", VK_ALLOC_SCOPE, format!("{VRAM_CAP_ENV}={v:?} is not a whole number of MiB; ignoring it (auto, no cap)"), crate::json::Json::Null);
+            0
+        }
+    },
+});
+
+/// Device-local allocation cap in bytes from `LMX_VRAM_CAP_MB`; 0 means auto (no cap).
+pub fn vram_cap_bytes() -> u64 {
+    *VRAM_CAP
+}
+
+/// Applies the knob to a discovered VRAM budget: `full` when auto, otherwise the smaller of the two.
+/// Callers that size caches from a VRAM budget should pass their budget through this.
+pub fn vram_budget_cap(full: u64) -> u64 {
+    match vram_cap_bytes() {
+        0 => full,
+        c => full.min(c),
+    }
+}
 
 // Max-speed scheduling (tuner knob `max-speed`). It only changes how often the CPU waits on the GPU.
 // It never changes which kernels run or what they read and write, so outputs are bit-identical.
@@ -158,17 +199,19 @@ fn find_type(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::Memo
 
 impl Gpu {
     pub fn new(index: usize) -> Result<Gpu, String> {
-        let vkc = Vk::new()?;
-        let pd = *vkc.devices().get(index).ok_or("no such GPU")?;
+        let vkc = Vk::new().map_err(|e| format!("instance step failed before GPU #{index} was selected (Vulkan instance/loader): {e}"))?;
+        let devices = vkc.devices();
+        let pd = *devices.get(index).ok_or_else(|| format!("GPU #{index} not found: the Vulkan instance enumerates {} physical device(s)", devices.len()))?;
         let inst = &vkc.instance;
         let props = unsafe { inst.get_physical_device_properties(pd) };
         let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        let label = format!("device #{index} ({name})");
         let fams = unsafe { inst.get_physical_device_queue_family_properties(pd) };
         let qfam = fams
             .iter()
             .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
             .or_else(|| fams.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE)))
-            .ok_or("no compute queue")? as u32;
+            .ok_or_else(|| format!("{label}: no compute queue family among {} queue families", fams.len()))? as u32;
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfam).queue_priorities(&prio)];
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
@@ -204,18 +247,25 @@ impl Gpu {
         if !ext_names.is_empty() {
             dci = dci.enabled_extension_names(&ext_names);
         }
-        let dev = unsafe { inst.create_device(pd, &dci, None) }.map_err(|e| format!("vkCreateDevice: {e}"))?;
+        let n_ext = ext_names.len();
+        let dev = unsafe { inst.create_device(pd, &dci, None) }.map_err(|e| {
+            format!("{label}: vkCreateDevice failed (instance ok; queue family {qfam}, {n_ext} device extension(s), dot8 {dot8}, coherent_amd {coherent_amd}): {e:?} (VkResult {})", e.as_raw())
+        })?;
         let queue = unsafe { dev.get_device_queue(qfam, 0) };
         let mem = unsafe { inst.get_physical_device_memory_properties(pd) };
-        let pool = unsafe { dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.map_err(|e| e.to_string())?;
-        let cbs = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(2)) }.map_err(|e| e.to_string())?;
+        let fail = |step: &str, e: vk::Result| format!("{label}: {step} failed after vkCreateDevice succeeded: {e:?} (VkResult {})", e.as_raw());
+        let pool = unsafe { dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.map_err(|e| fail("vkCreateCommandPool", e))?;
+        let cbs = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(2)) }.map_err(|e| fail("vkAllocateCommandBuffers", e))?;
         let cmd = cbs[0];
-        let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?;
-        let fence2 = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?;
+        let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| fail("vkCreateFence", e))?;
+        let fence2 = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| fail("vkCreateFence (second)", e))?;
         let alt = (cbs[1], fence2, false);
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
-        let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
+        let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| fail("vkCreatePipelineLayout", e))?;
         let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, tag: None, _vkc: vkc };
+        if vram_cap_bytes() > 0 {
+            crate::diaglog::log("info", VK_ALLOC_SCOPE, format!("{VRAM_CAP_ENV}={} MiB: device-local allocations capped for {label}", vram_cap_bytes() >> 20), crate::json::Json::Null);
+        }
         g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
         g.mm_part = g.buffer(MM_PART)?.0;
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
@@ -327,35 +377,133 @@ impl Gpu {
         Ok(())
     }
 
+    /// Creates one buffer and binds device memory to it. Every failing step is logged under `vulkan_alloc`
+    /// with its VkResult, allocation kind, size and heap. The error text always contains "allocate", which the
+    /// load ladder in runtime.rs matches to retry with a smaller expert cache.
     fn alloc_raw(&mut self, size: u64, kind: Mem) -> Result<Buf, String> {
         let host = kind != Mem::Device;
-        unsafe {
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-            let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE), None).map_err(|e| e.to_string())?;
-            let req = self.dev.get_buffer_memory_requirements(buf);
-            let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let ti = match kind {
-                Mem::Device => find_type(&self.mem, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE),
-                Mem::Upload => find_type(&self.mem, req.memory_type_bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL),
-                Mem::Mailbox => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                    .filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED))
-                    .or_else(|| find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD, vk::MemoryPropertyFlags::DEVICE_LOCAL).filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD)))
-                    .or_else(|| find_type(&self.mem, req.memory_type_bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
-                Mem::Readback => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                    .filter(|&i| self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::HOST_CACHED))
-                    .or_else(|| find_type(&self.mem, req.memory_type_bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let bci = vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buf = unsafe { self.dev.create_buffer(&bci, None) }.map_err(|e| self.alloc_fail(kind, size, "vkCreateBuffer", Some(e), None, 0))?;
+        let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
+        let Some(ti) = self.memory_type_for(kind, req.memory_type_bits) else {
+            unsafe { self.dev.destroy_buffer(buf, None) };
+            let msg = format!("no memory type for {size} B {} buffer (memory_type_bits {:#x})", kind.label(), req.memory_type_bits);
+            crate::diaglog::log("error", VK_ALLOC_SCOPE, msg.clone(), crate::json::Json::obj().set("step", "memory type selection").set("kind", kind.label()).set("requested_bytes", size).set("memory_type_bits", req.memory_type_bits));
+            return Err(msg);
+        };
+        let aligned = req.size;
+        let cap = vram_cap_bytes();
+        if !host && cap > 0 && self.vram_used.saturating_add(aligned) > cap {
+            unsafe { self.dev.destroy_buffer(buf, None) };
+            return Err(self.alloc_fail(kind, size, "LMX_VRAM_CAP_MB pre-check", None, Some(ti), aligned));
+        }
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let ai = vk::MemoryAllocateInfo::default().allocation_size(aligned).memory_type_index(ti).push_next(&mut flags);
+        let mem = match unsafe { self.dev.allocate_memory(&ai, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { self.dev.destroy_buffer(buf, None) };
+                return Err(self.alloc_fail(kind, size, "vkAllocateMemory", Some(e), Some(ti), aligned));
             }
-            .ok_or("no memory type")?;
-            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ti).push_next(&mut flags);
-            let mem = self.dev.allocate_memory(&ai, None).map_err(|e| format!("allocate {} MB: {e}", size >> 20))?;
-            self.dev.bind_buffer_memory(buf, mem, 0).map_err(|e| e.to_string())?;
-            let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
-            let ptr = if host { self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| e.to_string())? as *mut u8 } else { std::ptr::null_mut() };
-            if !host {
-                self.vram_used += req.size;
+        };
+        if let Err(e) = unsafe { self.dev.bind_buffer_memory(buf, mem, 0) } {
+            unsafe {
+                self.dev.free_memory(mem, None);
+                self.dev.destroy_buffer(buf, None);
             }
-            Ok(Buf { buf, mem, addr, ptr, size })
+            return Err(self.alloc_fail(kind, size, "vkBindBufferMemory", Some(e), Some(ti), aligned));
+        }
+        let addr = unsafe { self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
+        let ptr = if host {
+            match unsafe { self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
+                Ok(p) => p as *mut u8,
+                Err(e) => {
+                    unsafe {
+                        self.dev.free_memory(mem, None);
+                        self.dev.destroy_buffer(buf, None);
+                    }
+                    return Err(self.alloc_fail(kind, size, "vkMapMemory", Some(e), Some(ti), aligned));
+                }
+            }
+        } else {
+            std::ptr::null_mut()
+        };
+        if !host {
+            self.vram_used += aligned;
+        }
+        Ok(Buf { buf, mem, addr, ptr, size })
+    }
+
+    /// Picks the memory type for an allocation kind (same preference order as before).
+    fn memory_type_for(&self, kind: Mem, bits: u32) -> Option<u32> {
+        let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        match kind {
+            Mem::Device => find_type(&self.mem, bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE),
+            Mem::Upload => find_type(&self.mem, bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            Mem::Mailbox => find_type(&self.mem, bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED))
+                .or_else(|| find_type(&self.mem, bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD, vk::MemoryPropertyFlags::DEVICE_LOCAL).filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD)))
+                .or_else(|| find_type(&self.mem, bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
+            Mem::Readback => find_type(&self.mem, bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .filter(|&i| self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::HOST_CACHED))
+                .or_else(|| find_type(&self.mem, bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
+        }
+    }
+
+    /// Logs one failed allocation step under `vulkan_alloc` (level error) and returns the error text.
+    /// `res` is the VkResult when a Vulkan call failed; `ty` is the memory type index when one was chosen.
+    fn alloc_fail(&self, kind: Mem, size: u64, step: &str, res: Option<vk::Result>, ty: Option<u32>, aligned: u64) -> String {
+        let heap = ty.map(|t| self.mem.memory_types[t as usize].heap_index);
+        let heap_bytes = heap.map_or(0, |h| self.mem.memory_heaps[h as usize].size);
+        let cap = vram_cap_bytes();
+        let vk_part = match res {
+            Some(r) => format!("VkResult {} ({r:?})", r.as_raw()),
+            None => "no VkResult (rejected before vkAllocateMemory)".to_string(),
+        };
+        let cap_txt = if cap == 0 { "auto".to_string() } else { format!("{} MiB", cap >> 20) };
+        let msg = format!(
+            "allocate {:.2} MiB ({size} B, aligned {aligned} B, {} memory) failed at {step}: {vk_part}; memory type {}, heap {} of {:.2} MiB; device in use {:.2} MiB; {VRAM_CAP_ENV} {cap_txt}",
+            size as f64 / 1048576.0,
+            kind.label(),
+            ty.map_or("n/a".to_string(), |t| t.to_string()),
+            heap.map_or("n/a".to_string(), |h| h.to_string()),
+            heap_bytes as f64 / 1048576.0,
+            self.vram_used as f64 / 1048576.0,
+        );
+        let detail = crate::json::Json::obj()
+            .set("step", step)
+            .set("kind", kind.label())
+            .set("requested_bytes", size)
+            .set("aligned_bytes", aligned)
+            .set("vk_result", res.map_or("none".to_string(), |r| format!("{r:?}")))
+            .set("vk_result_code", res.map_or(crate::json::Json::Null, |r| crate::json::Json::from(r.as_raw())))
+            .set("memory_type", ty.map_or(crate::json::Json::Null, |t| crate::json::Json::from(t)))
+            .set("heap", heap.map_or(crate::json::Json::Null, |h| crate::json::Json::from(h)))
+            .set("heap_bytes", heap_bytes)
+            .set("device_in_use_bytes", self.vram_used)
+            .set("cap_bytes", cap);
+        crate::diaglog::log("error", VK_ALLOC_SCOPE, msg.clone(), detail);
+        msg
+    }
+
+    /// Device-local chunk allocation with halving fallback: when `want` does not fit, retry with half the size,
+    /// recursively, never below `floor` (the request itself, since a smaller chunk could not hold it).
+    /// Only allocation failures split; any other error is returned at once.
+    fn alloc_split(&mut self, want: u64, floor: u64) -> Result<(Buf, u64), String> {
+        match self.alloc_raw(want, Mem::Device) {
+            Ok(b) => Ok((b, want)),
+            Err(e) if want > floor && e.contains("allocate") => {
+                let next = (want / 2).max(floor);
+                crate::diaglog::log(
+                    "warn",
+                    VK_ALLOC_SCOPE,
+                    format!("{want} B chunk did not fit; splitting to {next} B (floor {floor} B)"),
+                    crate::json::Json::obj().set("from_bytes", want).set("to_bytes", next).set("floor_bytes", floor),
+                );
+                self.alloc_split(next, floor)
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -433,18 +581,7 @@ impl Gpu {
                 return Ok((b.addr + off, b.buf, off));
             }
         }
-        let mut chunk = ARENA_CHUNK.max(size);
-        let b = loop {
-            match self.alloc_raw(chunk, Mem::Device) {
-                Ok(b) => break b,
-                Err(e) => {
-                    if chunk <= size {
-                        return Err(e);
-                    }
-                    chunk = (chunk / 2).max(size);
-                }
-            }
-        };
+        let (b, chunk) = self.alloc_split(ARENA_CHUNK.max(size), size)?;
         let addr = b.addr;
         let buf = b.buf;
         self.owned.push(b);

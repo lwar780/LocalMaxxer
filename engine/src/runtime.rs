@@ -23,6 +23,9 @@ pub struct Engine {
     /// NOT WIRED YET note near `plan_prefill`).
     #[allow(dead_code)]
     pub prefill: PrefillPlan,
+    /// Where the weights live for this load and why. See the offload mode section.
+    #[allow(dead_code)]
+    pub offload: OffloadPlan,
 }
 
 fn read_usage(path: &Path, n_layer: usize, n_expert: usize) -> Option<Vec<f32>> {
@@ -507,6 +510,9 @@ pub fn log_startup() {
     let root = models_dir();
     let n = crate::local_models::discover_local(&root).len();
     let msg = format!("models dir {} has {n} local variant(s); catalog has {} model(s)", root.display(), crate::catalog::models().len());
+    if cfg!(feature = "cuda") {
+        let _ = cuda::prepare_dlls();
+    }
     diaglog::log("info", "models", msg.as_str(), Json::Null);
     let explicit = EXPLICIT_GGUF.get().map(|p| p.display().to_string());
     let cuda_raw = std::env::var("LMX_CUDA").ok();
@@ -554,71 +560,219 @@ fn load_fail(path: &Path, stage: &str, e: &str) -> String {
     msg
 }
 
+// ---- Offload mode ----------------------------------------------------------------------------
+//
+// Where the weights live for one load:
+// - `Vulkan`: dense and expert weights are resident on the GPU (gmodel.rs).
+// - `PartialOffload`: the Vulkan path was wanted and is unavailable. The device probe failed,
+//   the GPU load failed, the VRAM budget fell below the minimum viable size, or `LMX_NO_VULKAN=1`
+//   forced it. Weights stay on the CPU and requests run on the CPU path.
+// - `Cpu`: no GPU path was attempted (`LMX_CPU`, or no discrete GPU).
+// Every load logs its mode under diaglog scope `partial_offload`, with the reason. The mode is
+// fixed for the life of an Engine. A GPU error while serving is logged by `run` and does not
+// change the mode.
+//
+// The minimum viable VRAM (`min_viable_vram`) is the floor for the GPU load retry loop. The loop
+// shrinks the expert cache in `VRAM_CUT_STEP` steps while the budget stays at or above the floor,
+// so a GPU that is short on memory serves with a small cache instead of dropping to the CPU.
+// Dense weights, KV, the safety margin and a minimal expert cache are all counted.
+//
+// NOT WIRED: CUDA prefill GEMMs on the CPU path. The CPU prefill runs `model::Session::forward`
+// per token (model.rs), so a GEMM hook has to go there. The plan still records the CUDA route in
+// the mode log.
+
+pub const OFFLOAD_SCOPE: &str = "partial_offload";
+/// Expert-cache shrink per retry when a GPU load does not fit.
+const VRAM_CUT_STEP: u64 = 384 << 20;
+/// Upper bound on GPU load attempts per load, so a shrinking budget cannot loop for long.
+const MAX_GPU_ATTEMPTS: usize = 8;
+/// Expert cache floor, in tokens of routing (`n_used` experts per token).
+const MIN_CACHE_TOKENS: usize = 2;
+
+/// Where the weights are for one load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffloadMode {
+    Vulkan,
+    PartialOffload,
+    Cpu,
+}
+
+impl OffloadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OffloadMode::Vulkan => "vulkan",
+            OffloadMode::PartialOffload => "partial_offload",
+            OffloadMode::Cpu => "cpu",
+        }
+    }
+}
+
+/// The mode chosen for one load, with its reason. Stored on `Engine`.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // read once a status surface shows the mode
+pub struct OffloadPlan {
+    pub mode: OffloadMode,
+    pub reason: String,
+    pub min_viable_vram: u64,
+}
+
+/// `LMX_NO_VULKAN` forces the degraded path when it is exactly `1`.
+fn no_vulkan_forced(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether a GPU load is attempted: `Ok((device index, usable VRAM bytes))`, or the mode and
+/// reason for skipping it.
+fn gpu_entry() -> Result<(usize, u64), (OffloadMode, String)> {
+    if std::env::var("LMX_CPU").is_ok() {
+        return Err((OffloadMode::Cpu, "LMX_CPU set".to_string()));
+    }
+    if no_vulkan_forced(std::env::var("LMX_NO_VULKAN").ok().as_deref()) {
+        return Err((OffloadMode::PartialOffload, "LMX_NO_VULKAN=1 forces the degraded path".to_string()));
+    }
+    let probe = crate::hw::probe();
+    match probe.primary_gpu().filter(|g| g.discrete).map(|g| (g.index, g.usable_vram_bytes())) {
+        Some(dev) => Ok(dev),
+        None => match probe.gpu_error.as_ref() {
+            Some(e) => Err((OffloadMode::PartialOffload, format!("Vulkan device probe failed: {e}"))),
+            None => Err((OffloadMode::Cpu, "no discrete GPU in the hardware probe".to_string())),
+        },
+    }
+}
+
+/// The expert-cache cut to try after a failed GPU load, or `None` when the attempt limit is reached
+/// or the next budget would fall below `floor`. `attempts` counts the load just made.
+fn next_cut(full: u64, cut: u64, attempts: usize, floor: u64) -> Option<u64> {
+    let next = cut + VRAM_CUT_STEP;
+    (attempts < MAX_GPU_ATTEMPTS && full.saturating_sub(next) >= floor).then_some(next)
+}
+
+/// Smallest VRAM budget the GPU path runs with. It counts the dense weights (every tensor except
+/// the expert stacks and the host-side embeddings), KV for `context` tokens at 2 bytes per K and V
+/// element (an upper bound, gmodel.rs stores KV smaller), the safety margin (`LMX_MARGIN_MB`, same
+/// default as gmodel.rs), and an expert cache of `MIN_CACHE_TOKENS` tokens of routing.
+pub fn min_viable_vram(cpu: &model::Model, context: usize) -> u64 {
+    let c = &cpu.cfg;
+    let mut dense = 0u64;
+    let mut exps_by_layer: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+    for (name, w) in cpu.weights() {
+        let bytes = w.bytes().len() as u64;
+        if name.contains("_exps.") {
+            let layer = name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|s| s.parse::<usize>().ok());
+            if let Some(l) = layer {
+                *exps_by_layer.entry(l).or_default() += bytes;
+            }
+        } else if name != "token_embd.weight" && name != "per_layer_token_embd.weight" {
+            dense += bytes;
+        }
+    }
+    let kv_row: u64 = (0..c.n_layer)
+        .filter(|&l| c.full_attn.get(l).copied().unwrap_or(true))
+        .map(|l| {
+            let nkv = c.kv_heads.get(l).copied().unwrap_or(c.n_kv);
+            let hd = c.head_dims.get(l).copied().unwrap_or(c.head_dim);
+            (nkv * hd * 2 * 2) as u64
+        })
+        .sum();
+    let kv = kv_row * context as u64;
+    let margin = std::env::var("LMX_MARGIN_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(if cfg!(target_os = "linux") { 800 } else { 400 }) << 20;
+    let per_expert = exps_by_layer.values().copied().max().unwrap_or(0) / c.n_expert.max(1) as u64;
+    let cache = per_expert * (c.n_used * MIN_CACHE_TOKENS) as u64;
+    dense + kv + margin + cache
+}
+
+/// Loads the Vulkan GPU path on device `index`, shrinking the expert cache while the budget stays
+/// at or above `floor`. `Ok((state, drafter attached))`, or the reason the GPU path is unavailable.
+fn load_vulkan(model: &Arc<model::Model>, (index, full): (usize, u64), tdir: Option<&Path>, context: usize, usage_path: &Path, floor: u64) -> Result<(GpuState, bool), String> {
+    let mut cut: u64 = 0;
+    let mut attempts = 0usize;
+    loop {
+        let budget = crate::gpu::vram_budget_cap(full.saturating_sub(cut));
+        attempts += 1;
+        let next = next_cut(full, cut, attempts, floor);
+        match GpuModel::load(Arc::clone(model), index, context, budget, tdir.is_some()) {
+            Ok(mut g) => {
+                ipc::log("info", format!("GPU: {:.2} GB in VRAM, {} expert cache slots, budget {:.2} GB, context {context}", g.g.vram_used as f64 / 1e9, g.cached_experts().1, budget as f64 / 1e9));
+                let mut active = false;
+                if let Some(dir) = tdir {
+                    match g.attach_drafter(dir) {
+                        Ok(()) => {
+                            active = true;
+                            ipc::log("info", format!("turbo drafter loaded from {}", dir.display()))
+                        }
+                        Err(e) if next.is_some() && e.contains("allocat") => {
+                            ipc::log("info", format!("turbo drafter did not fit ({e}), reloading with a smaller expert cache"));
+                            drop(g);
+                            cut = next.unwrap_or(cut);
+                            continue;
+                        }
+                        Err(e) => ipc::log("info", format!("turbo drafter unavailable: {e}")),
+                    }
+                }
+                if let Some(v) = read_usage(usage_path, model.cfg.n_layer, model.cfg.n_expert) {
+                    g.set_usage(&v);
+                }
+                return Ok((GpuState::new(g), active));
+            }
+            Err(e) if next.is_some() && e.contains("allocat") => {
+                ipc::log("info", format!("GPU load did not fit ({e}), retrying with a smaller expert cache"));
+                cut = next.unwrap_or(cut);
+            }
+            Err(e) if e.contains("allocat") => {
+                let why = format!("GPU load did not fit at budget {:.2} GB (minimum viable {:.2} GB, {attempts} attempt(s)): {e}", budget as f64 / 1e9, floor as f64 / 1e9);
+                ipc::log("info", format!("GPU path unavailable: {why}"));
+                return Err(why);
+            }
+            Err(e) => {
+                ipc::log("info", format!("GPU path unavailable: {e}"));
+                return Err(format!("Vulkan load failed: {e}"));
+            }
+        }
+    }
+}
+
+/// Logs the mode chosen for this load and the prefill route planned with it. Degraded mode logs at warn.
+fn log_offload(plan: &OffloadPlan, prefill: &PrefillPlan) {
+    let level = if plan.mode == OffloadMode::PartialOffload { "warn" } else { "info" };
+    let gb = plan.min_viable_vram as f64 / 1e9;
+    diaglog::log(
+        level,
+        OFFLOAD_SCOPE,
+        format!("mode {}: {} (prefill route={}, fallback={}; min viable VRAM {gb:.2} GB)", plan.mode.as_str(), plan.reason, prefill.route.as_str(), prefill.fallback),
+        Json::obj()
+            .set("mode", plan.mode.as_str())
+            .set("reason", plan.reason.as_str())
+            .set("prefill_route", prefill.route.as_str())
+            .set("prefill_fallback", prefill.fallback)
+            .set("min_viable_vram_gb", gb),
+    );
+}
+
 pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turbo: bool) -> Result<(Engine, Option<String>), String> {
     let tdir = if turbo { drafter_dir(id) } else { None };
     if turbo && tdir.is_none() {
         let checked = models_dir().join(id).join("turbo");
         diaglog::log("info", "models", format!("turbo requested but no drafter at {} (needs model.safetensors and config.json); loading without it", checked.display()), Json::Null);
     }
-    let mut active = false;
     let (path, used) = resolve(id, prefer)?;
     ipc::log("info", format!("loading {}", path.display()));
     let usage_path = path.parent().map(|p| p.join("expert-usage.bin")).unwrap_or_else(|| PathBuf::from("expert-usage.bin"));
     let gf = gguf::Gguf::open(&path).map_err(|e| load_fail(&path, "GGUF header read", &e))?;
     let tok = tokenizer::Tokenizer::from_gguf(&gf).map_err(|e| load_fail(&path, "tokenizer build", &e))?;
     let model = Arc::new(model::Model::load(Path::new(&path), threads).map_err(|e| load_fail(&path, "weight load", &e))?);
-    let gpu = if std::env::var("LMX_CPU").is_ok() {
-        None
-    } else {
-        let probe = crate::hw::probe();
-        match probe.primary_gpu().filter(|g| g.discrete).map(|g| (g.index, g.usable_vram_bytes())) {
-            Some((i, full)) => {
-                let step: u64 = 384 << 20;
-                let mut cut: u64 = 0;
-                loop {
-                    let budget = full.saturating_sub(cut);
-                    let retry = cut < 3 * step;
-                    match GpuModel::load(Arc::clone(&model), i, context, budget, tdir.is_some()) {
-                        Ok(mut g) => {
-                            ipc::log("info", format!("GPU: {:.2} GB in VRAM, {} expert cache slots, budget {:.2} GB, context {context}", g.g.vram_used as f64 / 1e9, g.cached_experts().1, budget as f64 / 1e9));
-                            if let Some(dir) = &tdir {
-                                match g.attach_drafter(dir) {
-                                    Ok(()) => {
-                                        active = true;
-                                        ipc::log("info", format!("turbo drafter loaded from {}", dir.display()))
-                                    }
-                                    Err(e) if retry && e.contains("allocat") => {
-                                        ipc::log("info", format!("turbo drafter did not fit ({e}), reloading with a smaller expert cache"));
-                                        drop(g);
-                                        cut += step;
-                                        continue;
-                                    }
-                                    Err(e) => ipc::log("info", format!("turbo drafter unavailable: {e}")),
-                                }
-                            }
-                            if let Some(v) = read_usage(&usage_path, model.cfg.n_layer, model.cfg.n_expert) {
-                                g.set_usage(&v);
-                            }
-                            break Some(GpuState::new(g));
-                        }
-                        Err(e) if retry && e.contains("allocat") => {
-                            ipc::log("info", format!("GPU load did not fit ({e}), retrying with a smaller expert cache"));
-                            cut += step;
-                        }
-                        Err(e) => {
-                            ipc::log("info", format!("GPU path unavailable: {e}"));
-                            break None;
-                        }
-                    }
-                }
-            }
-            None => None,
-        }
+    let floor = min_viable_vram(&model, context);
+    let (gpu, active, offload) = match gpu_entry() {
+        Err((mode, reason)) => (None, false, OffloadPlan { mode, reason, min_viable_vram: floor }),
+        Ok(dev) => match load_vulkan(&model, dev, tdir.as_deref(), context, &usage_path, floor) {
+            Ok((st, act)) => (Some(st), act, OffloadPlan { mode: OffloadMode::Vulkan, reason: "weights resident in VRAM".to_string(), min_viable_vram: floor }),
+            Err(reason) => (None, false, OffloadPlan { mode: OffloadMode::PartialOffload, reason, min_viable_vram: floor }),
+        },
     };
     let seq_cap = gpu.as_ref().map(|st| st.model.bank_count()).unwrap_or_else(max_batch);
     ipc::log("info", format!("continuous batching: up to {seq_cap} sequence(s) at once"));
     let prefill = plan_prefill(CudaFirst::from_env(), gpu.is_some());
-    Ok((Engine { model, gpu: std::sync::Mutex::new(gpu), tok, usage_path, turbo: active, seq_cap, prefill }, used))
+    log_offload(&offload, &prefill);
+    Ok((Engine { model, gpu: std::sync::Mutex::new(gpu), tok, usage_path, turbo: active, seq_cap, prefill, offload }, used))
 }
 
 // ---- CUDA-first dense prefill GEMM ------------------------------------------------------
@@ -2768,4 +2922,41 @@ pub fn parse_call(s: &str) -> Option<tokenizer::ToolCall> {
         body = &r2[end..];
     }
     (!name.is_empty()).then_some(tokenizer::ToolCall { name, args })
+}
+
+#[cfg(test)]
+mod offload_mode_tests {
+    use super::*;
+
+    #[test]
+    fn lmx_no_vulkan_forces_only_on_exact_one() {
+        assert!(no_vulkan_forced(Some("1")));
+        assert!(no_vulkan_forced(Some(" 1 ")));
+        assert!(!no_vulkan_forced(Some("0")));
+        assert!(!no_vulkan_forced(Some("yes")));
+        assert!(!no_vulkan_forced(None));
+    }
+
+    #[test]
+    fn retry_cut_follows_the_floor() {
+        let full = 4u64 << 30;
+        let floor = 1u64 << 30;
+        // A 3072 MiB cut leaves exactly the floor: allowed. A 3456 MiB cut leaves less: refused.
+        assert_eq!(next_cut(full, 2688 << 20, 2, floor), Some(3072 << 20));
+        assert_eq!(next_cut(full, 3072 << 20, 3, floor), None);
+    }
+
+    #[test]
+    fn retry_cut_stops_at_the_attempt_limit() {
+        let full = u64::MAX / 2;
+        assert!(next_cut(full, 0, MAX_GPU_ATTEMPTS - 1, 0).is_some());
+        assert_eq!(next_cut(full, 0, MAX_GPU_ATTEMPTS, 0), None);
+    }
+
+    #[test]
+    fn mode_names_are_stable() {
+        assert_eq!(OffloadMode::Vulkan.as_str(), "vulkan");
+        assert_eq!(OffloadMode::PartialOffload.as_str(), "partial_offload");
+        assert_eq!(OffloadMode::Cpu.as_str(), "cpu");
+    }
 }

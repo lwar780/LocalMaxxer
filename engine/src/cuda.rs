@@ -7,6 +7,9 @@
 //! - The feature uses cudarc with `dynamic-loading`, so libcuda and libcublas are
 //!   opened at runtime and building needs no CUDA toolkit. A host with no NVIDIA
 //!   driver just reports `available() == false`.
+//! - Windows: `prepare_dlls` runs before the first load. It adds the CUDA 12.x bin folder
+//!   to the DLL search path and logs every DLL it probed (scope `cuda_dlls`). A 13.x-only
+//!   install is reported as a warning, because this build loads `cublas64_12.dll` only.
 //!
 //! # Target
 //! - GPU: sm_61 (Pascal: GTX 1060/1070/1080, Titan X Pascal, Quadro P-series).
@@ -41,6 +44,7 @@
 #![allow(dead_code)] // PrefillGemm::ordinal and TOOLKIT_TARGET have no callers yet
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 #[cfg(feature = "cuda")]
 use std::sync::{Arc, LazyLock, Mutex};
@@ -213,12 +217,15 @@ pub struct PrefillGemm {
 impl PrefillGemm {
     /// Opens device `ordinal`, checks it is at least sm_61, and creates a cuBLAS handle.
     pub fn new(ordinal: usize) -> CudaResult<Self> {
+        // DLL discovery comes first: it sets the loader search path that cudarc's dlopen uses.
+        let dlls = prepare_dlls();
         // Missing libcuda/libcublas may surface as a panic inside cudarc's dynamic loader
         // rather than an Err. Catch it so a GPU-less host degrades to "unavailable".
         std::panic::catch_unwind(|| Self::init(ordinal)).unwrap_or_else(|_| {
-            Err(CudaError::Unavailable(
-                "CUDA driver or cuBLAS library could not be loaded".to_string(),
-            ))
+            Err(CudaError::Unavailable(format!(
+                "CUDA driver or cuBLAS library could not be loaded. {}",
+                dlls.hint
+            )))
         })
     }
 
@@ -438,6 +445,340 @@ fn check_dims(m: usize, n: usize, k: usize, a_len: usize, b_len: usize, c_len: u
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Windows DLL discovery
+// ---------------------------------------------------------------------------
+//
+// cudarc's `cuda-12090` build opens `cublas64_12.dll` by bare name through libloading,
+// which uses the standard Windows search order. A host with only CUDA 13.x has
+// `cublas64_13.dll`, which this build never asks for, so CUDA used to fail silently.
+// Discovery finds the 12.x DLLs on disk, adds their folder to the process DLL search
+// path (`SetDllDirectoryW`, which affects the whole process), and logs every path it
+// probed under the `cuda_dlls` diaglog scope. It runs once, before the first cuBLAS load.
+
+/// Diaglog scope for every DLL discovery line.
+const DLL_SCOPE: &str = "cuda_dlls";
+
+/// Default NVIDIA toolkit root. Each install is a `vMAJOR.MINOR` folder with a `bin` inside.
+const TOOLKIT_ROOT: &str = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA";
+
+/// A cuBLAS DLL this crate may load, tagged with its CUDA major line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DllSpec {
+    pub major: u32,
+    pub name: &'static str,
+}
+
+/// cuBLAS DLLs to probe in each folder, 12.x first. `cublas64_*` is the entry point and
+/// `cublasLt64_*` is its dependency.
+const CUBLAS_DLLS: [DllSpec; 4] = [
+    DllSpec { major: 12, name: "cublas64_12.dll" },
+    DllSpec { major: 12, name: "cublasLt64_12.dll" },
+    DllSpec { major: 13, name: "cublas64_13.dll" },
+    DllSpec { major: 13, name: "cublasLt64_13.dll" },
+];
+
+/// Driver DLL. It lives in System32 and is probed for the log only.
+const DRIVER_DLL: &str = "nvcuda.dll";
+
+/// One folder on the DLL search list, with the reason it is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchDir {
+    pub label: String,
+    pub path: PathBuf,
+}
+
+/// Host facts the planner reads. Plain data, so tests can build it without touching the machine.
+#[derive(Debug, Clone, Default)]
+pub struct SearchInputs {
+    /// Folder of the running executable.
+    pub exe_dir: Option<PathBuf>,
+    /// Process environment as `(key, value)` pairs. Lookups ignore ASCII case.
+    pub env: Vec<(String, String)>,
+    /// Root of the NVIDIA toolkit installs.
+    pub toolkit_root: Option<PathBuf>,
+    /// `%LOCALAPPDATA%`, where per-user Python installs keep torch and nvidia-cublas wheels.
+    pub local_app_data: Option<PathBuf>,
+}
+
+impl SearchInputs {
+    /// Facts from the running process.
+    pub fn from_host() -> Self {
+        Self {
+            exe_dir: std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)),
+            env: std::env::vars_os()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+                .collect(),
+            toolkit_root: Some(PathBuf::from(TOOLKIT_ROOT)),
+            local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        }
+    }
+
+    /// Non-empty environment value, matched without regard to ASCII case.
+    fn var(&self, key: &str) -> Option<&str> {
+        self.env
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty())
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Ordered DLL search folders: the exe folder, `CUDA_PATH*` installs, toolkit installs
+/// (newest first), then `TORCH_LIB_DIR`, `LLAMA_CPP_DIR`, and per-user Python torch and
+/// nvidia-cublas folders. A folder listed twice keeps its first label.
+pub fn plan_search_dirs(inp: &SearchInputs) -> Vec<SearchDir> {
+    let mut dirs = Vec::new();
+    if let Some(exe) = &inp.exe_dir {
+        dirs.push(SearchDir { label: "exe".into(), path: exe.clone() });
+    }
+
+    let mut cuda_env: Vec<&(String, String)> = inp
+        .env
+        .iter()
+        .filter(|(k, v)| k.to_ascii_uppercase().starts_with("CUDA_PATH") && !v.is_empty())
+        .collect();
+    cuda_env.sort_by(|a, b| a.0.cmp(&b.0));
+    for (key, value) in cuda_env {
+        dirs.push(SearchDir { label: key.clone(), path: Path::new(value).join("bin") });
+    }
+
+    if let Some(root) = &inp.toolkit_root {
+        for (name, install) in toolkit_installs(root) {
+            dirs.push(SearchDir { label: format!("toolkit {name}"), path: install.join("bin") });
+        }
+    }
+
+    if let Some(torch) = inp.var("TORCH_LIB_DIR") {
+        dirs.push(SearchDir { label: "TORCH_LIB_DIR".into(), path: PathBuf::from(torch) });
+    }
+    if let Some(llama) = inp.var("LLAMA_CPP_DIR") {
+        dirs.push(SearchDir { label: "LLAMA_CPP_DIR".into(), path: PathBuf::from(llama) });
+    }
+    if let Some(local) = &inp.local_app_data {
+        for py in python_installs(&local.join("Programs").join("Python")) {
+            let site = py.join("Lib").join("site-packages");
+            dirs.push(SearchDir { label: "torch".into(), path: site.join("torch").join("lib") });
+            dirs.push(SearchDir {
+                label: "nvidia-cublas".into(),
+                path: site.join("nvidia").join("cublas").join("bin"),
+            });
+        }
+    }
+
+    dedupe(dirs)
+}
+
+/// Drops repeated folders (case-insensitive path match), keeping the first label.
+fn dedupe(dirs: Vec<SearchDir>) -> Vec<SearchDir> {
+    let mut seen = std::collections::HashSet::new();
+    dirs.into_iter()
+        .filter(|d| seen.insert(d.path.to_string_lossy().to_ascii_lowercase()))
+        .collect()
+}
+
+/// Installs under the toolkit root, named `vMAJOR.MINOR`, newest first.
+fn toolkit_installs(root: &Path) -> Vec<(String, PathBuf)> {
+    versioned_children(root, "v")
+}
+
+/// Python installs under `Programs\Python`, named `PythonNNN`, newest first.
+fn python_installs(root: &Path) -> Vec<PathBuf> {
+    versioned_children(root, "Python").into_iter().map(|(_, p)| p).collect()
+}
+
+/// Subfolders named `<prefix><dotted numbers>`, newest first. An unreadable root gives an empty list.
+fn versioned_children(root: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(Vec<u32>, String, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let key = numeric_key(name.strip_prefix(prefix)?)?;
+            Some((key, name, e.path()))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, name, path)| (name, path)).collect()
+}
+
+/// `"12.9"` gives `[12, 9]`. None if any dot-separated part is not a number.
+fn numeric_key(s: &str) -> Option<Vec<u32>> {
+    s.split('.').map(|part| part.parse::<u32>().ok()).collect()
+}
+
+/// One DLL path checked during discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    pub label: String,
+    pub path: PathBuf,
+    pub name: &'static str,
+    /// CUDA major line, or `None` for the driver.
+    pub major: Option<u32>,
+    pub found: bool,
+}
+
+/// Checks every cuBLAS DLL in every folder, in search-list order (4 probes per folder).
+pub fn probe_cublas(dirs: &[SearchDir]) -> Vec<Probe> {
+    dirs.iter()
+        .flat_map(|dir| {
+            CUBLAS_DLLS.iter().map(move |spec| {
+                let path = dir.path.join(spec.name);
+                Probe {
+                    label: dir.label.clone(),
+                    found: path.is_file(),
+                    path,
+                    name: spec.name,
+                    major: Some(spec.major),
+                }
+            })
+        })
+        .collect()
+}
+
+/// Checks for the driver DLL in System32.
+fn probe_driver(inp: &SearchInputs) -> Probe {
+    let root = inp.var("SystemRoot").unwrap_or(r"C:\Windows");
+    let path = Path::new(root).join("System32").join(DRIVER_DLL);
+    Probe { label: "driver".into(), found: path.is_file(), path, name: DRIVER_DLL, major: None }
+}
+
+/// The cuBLAS copy to load: the first 12.x `cublas64_12.dll` in search order, else the
+/// first 13.x copy. None when neither is present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub major: u32,
+    pub label: String,
+    pub dir: PathBuf,
+}
+
+pub fn choose(probes: &[Probe]) -> Option<Selection> {
+    [12, 13].into_iter().find_map(|major| {
+        probes
+            .iter()
+            .find(|p| p.found && p.major == Some(major) && p.name.starts_with("cublas64_"))
+            .map(|p| Selection {
+                major,
+                label: p.label.clone(),
+                dir: p.path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            })
+    })
+}
+
+/// Outcome of DLL discovery.
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone)]
+pub struct DllReport {
+    /// The cuBLAS copy chosen, if any.
+    pub selection: Option<Selection>,
+    /// Why cuBLAS may not load. Used as the tail of the `Unavailable` error text.
+    pub hint: String,
+}
+
+/// Runs DLL discovery once per process and returns its result. The first call probes the
+/// host, writes the `cuda_dlls` diaglog lines, and registers the 12.x folder. Later calls
+/// return the cached result. Call it at startup to get the log early.
+#[cfg(feature = "cuda")]
+pub fn prepare_dlls() -> &'static DllReport {
+    static REPORT: LazyLock<DllReport> = LazyLock::new(|| run_discovery(&SearchInputs::from_host()));
+    &REPORT
+}
+
+#[cfg(feature = "cuda")]
+fn run_discovery(inp: &SearchInputs) -> DllReport {
+    use crate::diaglog::log;
+    use crate::json::Json;
+
+    if !cfg!(windows) {
+        return DllReport { selection: None, hint: String::new() };
+    }
+
+    let dirs = plan_search_dirs(inp);
+    let mut probes = probe_cublas(&dirs);
+    probes.push(probe_driver(inp));
+    let selection = choose(&probes);
+
+    // One entry per folder: "[label] folder: name=found name=missing ...".
+    let groups: Vec<String> = probes
+        .chunk_by(|a, b| a.path.parent() == b.path.parent())
+        .map(|group| {
+            let folder = group[0].path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+            let files: Vec<String> = group
+                .iter()
+                .map(|p| format!("{}={}", p.name, if p.found { "found" } else { "missing" }))
+                .collect();
+            format!("[{}] {folder}: {}", group[0].label, files.join(" "))
+        })
+        .collect();
+    log("info", DLL_SCOPE, format!("probed {} DLL paths: {}", probes.len(), groups.join("; ")), Json::Null);
+
+    match &selection {
+        Some(sel) if sel.major == 12 => {
+            let beside_exe = inp.exe_dir.as_deref() == Some(sel.dir.as_path());
+            let registered = beside_exe || set_dll_directory(&sel.dir);
+            let folder = sel.dir.display();
+            if registered {
+                let place = if beside_exe { " (beside the exe)" } else { "" };
+                log("info", DLL_SCOPE, format!("using cuBLAS 12.x from {folder} [{}]{place}", sel.label), Json::Null);
+            } else {
+                log("warn", DLL_SCOPE, format!("cuBLAS 12.x found in {folder} but SetDllDirectoryW failed; cuBLAS may not load"), Json::Null);
+            }
+            DllReport {
+                selection: selection.clone(),
+                hint: format!("cuBLAS 12.x was found in {folder} but did not load; see the cuda_dlls log lines."),
+            }
+        }
+        Some(sel) => {
+            let folder = sel.dir.display();
+            log(
+                "warn",
+                DLL_SCOPE,
+                format!(
+                    "found cublas64_13.dll in {folder}, but this build (cudarc cuda-12090) only loads cublas64_12.dll. \
+                     CUDA stays unavailable and the engine falls back to Vulkan. Fix: install the CUDA 12.x toolkit, \
+                     or copy cublas64_12.dll and cublasLt64_12.dll beside the exe."
+                ),
+                Json::Null,
+            );
+            DllReport {
+                selection: selection.clone(),
+                hint: "Only cuBLAS 13.x (cublas64_13.dll) was found; this build needs cublas64_12.dll (CUDA 12.x).".into(),
+            }
+        }
+        None => {
+            log(
+                "warn",
+                DLL_SCOPE,
+                "no cublas64_12.dll or cublas64_13.dll in any probed folder; CUDA stays unavailable and the engine falls back to Vulkan",
+                Json::Null,
+            );
+            DllReport {
+                selection: None,
+                hint: "No cublas64_12.dll or cublas64_13.dll was found on the DLL search path.".into(),
+            }
+        }
+    }
+}
+
+/// Adds `dir` to the process DLL search path, so the name-only loads in cudarc find it.
+#[cfg(all(feature = "cuda", windows))]
+fn set_dll_directory(dir: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe extern "system" {
+        fn SetDllDirectoryW(path_name: *const u16) -> i32;
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+    unsafe { SetDllDirectoryW(wide.as_ptr()) != 0 }
+}
+
+#[cfg(all(feature = "cuda", not(windows)))]
+fn set_dll_directory(_dir: &Path) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,3 +812,130 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod dll_discovery_tests {
+    use super::*;
+    use std::fs;
+
+    /// Scratch folder under the system temp dir, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("lmx-cuda-dll-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn sub(&self, rel: &str) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::create_dir_all(&p).unwrap();
+            p
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn touch(dir: &Path, name: &str) {
+        fs::write(dir.join(name), b"").unwrap();
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn toolkit_folders_sort_newest_first_and_skip_non_versions() {
+        let root = Scratch::new("sort");
+        for v in ["v12.0", "v12.9", "v13.4", "v9.2", "vendor", "notes"] {
+            root.sub(v);
+        }
+        let names: Vec<String> = versioned_children(&root.0, "v").into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["v13.4", "v12.9", "v12.0", "v9.2"]);
+    }
+
+    #[test]
+    fn plan_order_is_exe_then_cuda_path_then_toolkit_then_torch() {
+        let s = Scratch::new("plan");
+        let exe = s.sub("app");
+        let cuda_path = s.sub("cuda-env");
+        s.sub("toolkit/v12.9/bin");
+        s.sub("toolkit/v13.4/bin");
+        s.sub("local/Programs/Python/Python312/Lib/site-packages/torch/lib");
+        s.sub("local/Programs/Python/Python311/Lib/site-packages/torch/lib");
+        let inp = SearchInputs {
+            exe_dir: Some(exe.clone()),
+            env: env(&[
+                ("CUDA_PATH", cuda_path.to_str().unwrap()),
+                ("CUDA_PATH_V13_4", ""),
+                // Same folder as the exe: must be dropped as a duplicate.
+                ("llama_cpp_dir", exe.to_str().unwrap()),
+            ]),
+            toolkit_root: Some(s.0.join("toolkit")),
+            local_app_data: Some(s.0.join("local")),
+        };
+        let dirs = plan_search_dirs(&inp);
+        let labels: Vec<&str> = dirs.iter().map(|d| d.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["exe", "CUDA_PATH", "toolkit v13.4", "toolkit v12.9", "torch", "nvidia-cublas", "torch", "nvidia-cublas"]
+        );
+        assert_eq!(dirs[1].path, cuda_path.join("bin"));
+        assert!(dirs[4].path.ends_with(Path::new("Python312").join("Lib").join("site-packages").join("torch").join("lib")));
+    }
+
+    #[test]
+    fn probe_reports_found_and_missing_per_folder() {
+        let s = Scratch::new("probe");
+        let tk12 = s.sub("tk12");
+        touch(&tk12, "cublas64_12.dll");
+        let probes = probe_cublas(&[SearchDir { label: "tk12".into(), path: tk12.clone() }]);
+        assert_eq!(probes.len(), CUBLAS_DLLS.len());
+        let found: Vec<&str> = probes.iter().filter(|p| p.found).map(|p| p.name).collect();
+        assert_eq!(found, ["cublas64_12.dll"]);
+        assert!(probes.iter().all(|p| p.label == "tk12" && p.path.parent() == Some(tk12.as_path())));
+    }
+
+    #[test]
+    fn twelve_x_wins_over_thirteen_x_in_any_order() {
+        let s = Scratch::new("prefer");
+        let exe = s.sub("app");
+        let tk13 = s.sub("tk13");
+        let tk12 = s.sub("tk12");
+        touch(&exe, "cublas64_13.dll");
+        touch(&tk13, "cublas64_13.dll");
+        touch(&tk12, "cublas64_12.dll");
+        touch(&tk12, "cublasLt64_12.dll");
+        let dirs = vec![
+            SearchDir { label: "exe".into(), path: exe },
+            SearchDir { label: "tk13".into(), path: tk13 },
+            SearchDir { label: "tk12".into(), path: tk12.clone() },
+        ];
+        let sel = choose(&probe_cublas(&dirs)).expect("a cuBLAS copy should be selected");
+        assert_eq!((sel.major, sel.label.as_str(), sel.dir), (12, "tk12", tk12));
+    }
+
+    #[test]
+    fn thirteen_only_is_selected_so_the_caller_can_warn() {
+        let s = Scratch::new("only13");
+        let tk13 = s.sub("tk13");
+        touch(&tk13, "cublas64_13.dll");
+        let sel = choose(&probe_cublas(&[SearchDir { label: "tk13".into(), path: tk13 }]));
+        assert_eq!(sel.map(|x| x.major), Some(13));
+    }
+
+    #[test]
+    fn nothing_found_selects_nothing() {
+        let s = Scratch::new("none");
+        let probes = probe_cublas(&[SearchDir { label: "empty".into(), path: s.sub("empty") }]);
+        assert!(probes.iter().all(|p| !p.found));
+        assert_eq!(choose(&probes), None);
+    }
+}
+
