@@ -178,6 +178,10 @@ impl GpuState {
         [live, snap, base].iter().filter_map(|c| c.as_ref()).filter(|e| e.1.len() < ids.len() && ids.starts_with(&e.1)).map(|e| e.1.len()).max().unwrap_or(0)
     }
 
+    /// Longest reusable prefix of `ids` over all banks. Ranks waiting turns for admission.
+    fn warm_score(&self, ids: &[u32]) -> usize {
+        (0..self.parked.len()).map(|i| self.reuse(i, ids)).max().unwrap_or(0)
+    }
     /// Chooses the bank for a new turn: the one with the longest reusable prefix, otherwise the
     /// least recently used. Banks in `claimed` belong to running turns and are skipped.
     fn pick(&self, ids: &[u32], claimed: &[usize]) -> Option<usize> {
@@ -1043,10 +1047,45 @@ fn seen_before(all: &[u32], most: usize) -> Vec<u32> {
     Vec::new()
 }
 
-/// Largest number of chat turns that run at once (`LMX_MAX_BATCH`, default 2, at most 8). The GPU
-/// keeps one sequence bank per slot. MLA models keep one bank, so they get one slot.
+/// Free VRAM below which only one sequence bank is allocated, so the expert cache keeps the rest.
+const BATCH_FREE_1_BYTES: u64 = 1 << 30;
+/// Free VRAM needed before the max-speed preset allows four sequence banks.
+const BATCH_FREE_MAX_SPEED_BYTES: u64 = 4 << 30;
+
+/// Largest number of chat turns that run at once. The GPU keeps one sequence bank per slot. MLA
+/// models keep one bank, so they get one slot. `LMX_MAX_BATCH` (1..=8) overrides the automatic
+/// choice. The choice is made once, on first use, and logged to diaglog scope `batch_sched`.
 pub fn max_batch() -> usize {
-    std::env::var("LMX_MAX_BATCH").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2).clamp(1, 8)
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let (cap, reason) = batch_cap_decision();
+        diaglog::log("info", "batch_sched", format!("batch cap {cap}: {reason}"), Json::obj().set("cap", cap));
+        cap
+    })
+}
+
+/// The batch cap and why. Rules, in order:
+/// - LMX_MAX_BATCH set and numeric: use it, clamped to 1..=8.
+/// - free VRAM unknown: 2 (the old default).
+/// - free < 1 GiB: 1. Free < 2 GiB: 2.
+/// - max-speed preset and free >= 4 GiB: 4. Otherwise: 2.
+fn batch_cap_decision() -> (usize, String) {
+    if let Some(v) = std::env::var("LMX_MAX_BATCH").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        return (v.clamp(1, 8), format!("LMX_MAX_BATCH={v}"));
+    }
+    let Some(free) = free_vram_bytes() else {
+        return (2, "free VRAM unknown, default 2".to_string());
+    };
+    let gib = free as f64 / (1u64 << 30) as f64;
+    if free < BATCH_FREE_1_BYTES {
+        (1, format!("free VRAM {gib:.2} GiB below 1 GiB"))
+    } else if free < 2 << 30 {
+        (2, format!("free VRAM {gib:.2} GiB below 2 GiB"))
+    } else if free >= BATCH_FREE_MAX_SPEED_BYTES && crate::tuner::env_knobs().max_speed {
+        (4, format!("max-speed preset, free VRAM {gib:.2} GiB"))
+    } else {
+        (2, format!("free VRAM {gib:.2} GiB"))
+    }
 }
 
 // ---- Continuous batching ---------------------------------------------------------------------
@@ -1079,9 +1118,19 @@ pub fn max_batch() -> usize {
 // Not done: one GPU dispatch that carries token rows from several sequences. Attention and the
 // recurrent layers still run per sequence, so steps interleave rather than fuse.
 
+/// A turn waiting for a slot. `warm` is its reusable prefix length on the best bank when it queued.
+struct Waiter {
+    id: u64,
+    warm: usize,
+    since: std::time::Instant,
+}
+
+/// A waiter older than this is served in arrival order, whatever its warmth. Keeps cold turns from starving.
+const WARM_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
 struct SchedState {
     next: u64,
-    queue: std::collections::VecDeque<u64>,
+    queue: std::collections::VecDeque<Waiter>,
     active: Vec<u64>,
     ready: Vec<u64>,
     last: u64,
@@ -1113,20 +1162,48 @@ fn sched_wait(g: std::sync::MutexGuard<'static, SchedState>) -> std::sync::Mutex
     }
 }
 
-/// Waits for a slot. Returns None if the turn was cancelled while it queued.
-fn admit(cancel: &AtomicBool, cap: usize) -> Option<u64> {
+/// The waiter to admit next. A young waiter with a reusable prefix goes first, the one with the
+/// longest prefix (ties: earliest arrival). Otherwise, and once the oldest waiter has aged past
+/// `WARM_GRACE`, the oldest waiter goes first.
+fn next_admit(q: &std::collections::VecDeque<Waiter>) -> Option<u64> {
+    let front = q.front()?;
+    let now = std::time::Instant::now();
+    if now.duration_since(front.since) >= WARM_GRACE {
+        return Some(front.id);
+    }
+    q.iter()
+        .filter(|w| w.warm > 0 && now.duration_since(w.since) < WARM_GRACE)
+        .max_by_key(|w| (w.warm, std::cmp::Reverse(w.since)))
+        .map(|w| w.id)
+        .or(Some(front.id))
+}
+
+/// Waits for a slot. `warm` ranks the turn against other waiters (0 = cold). Returns None if the
+/// turn was cancelled while it queued.
+fn admit(cancel: &AtomicBool, cap: usize, warm: usize) -> Option<u64> {
     let mut s = sched();
     let id = s.next;
     s.next += 1;
-    s.queue.push_back(id);
+    s.queue.push_back(Waiter { id, warm, since: std::time::Instant::now() });
     loop {
-        if s.queue.front() == Some(&id) && s.active.len() < cap.max(1) {
-            s.queue.pop_front();
+        if s.active.len() < cap.max(1) && next_admit(&s.queue) == Some(id) {
+            let older = s.queue.front().map(|w| w.id).filter(|&f| f != id);
+            s.queue.retain(|w| w.id != id);
             s.active.push(id);
+            let depth = s.queue.len();
+            drop(s);
+            if let Some(cold) = older {
+                diaglog::log(
+                    "info",
+                    "batch_sched",
+                    format!("admit seq {id} (reusable prefix {warm} tokens) ahead of older waiter {cold}"),
+                    Json::obj().set("seq", id).set("warm_tokens", warm).set("waiting", depth),
+                );
+            }
             return Some(id);
         }
         if cancel.load(Ordering::Relaxed) {
-            s.queue.retain(|&q| q != id);
+            s.queue.retain(|w| w.id != id);
             SCHED_CV.notify_all();
             return None;
         }
@@ -1681,7 +1758,13 @@ impl<'a> Job<'a> {
 }
 
 fn run_turn(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: &AtomicBool, base_len: usize) -> Result<Turn, String> {
-    let seq = match admit(cancel, engine.seq_cap) {
+    // Warmth only matters when turns can wait for each other. With one slot the path is unchanged.
+    let warm = if engine.seq_cap > 1 {
+        engine.gpu.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|st| st.warm_score(ids)).unwrap_or(0)
+    } else {
+        0
+    };
+    let seq = match admit(cancel, engine.seq_cap, warm) {
         Some(seq) => seq,
         None => {
             let mut job = Job::new(engine, id, ids, params, cancel, base_len, 0);

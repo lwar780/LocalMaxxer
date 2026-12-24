@@ -23,6 +23,60 @@ enum Mem {
 const ARENA_CHUNK: u64 = 1 << 30;
 const STAGING: u64 = 64 << 20;
 
+// Max-speed scheduling (tuner knob `max-speed`). It only changes how often the CPU waits on the GPU.
+// It never changes which kernels run or what they read and write, so outputs are bit-identical.
+// 0 = unset (fall back to the environment), 1 = forced off, 2 = forced on.
+static SPEED_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static SPEED_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    let preset = std::env::var("LM_TUNE_PRESET").map(|v| v.eq_ignore_ascii_case("max-speed")).unwrap_or(false);
+    preset || crate::tuner::env_knobs().max_speed
+});
+static SPEED_LOGGED: std::sync::Once = std::sync::Once::new();
+const SPEED_SCOPE: &str = "speed";
+
+/// Sets the max-speed scheduling mode from resolved knobs. Called by `tuner::apply_to_gpu`.
+pub fn set_max_speed(on: bool) {
+    SPEED_OVERRIDE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether max-speed scheduling is active: the resolved knob if one was set, else the environment.
+pub fn max_speed_active() -> bool {
+    match SPEED_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => *SPEED_ENV,
+    }
+}
+
+/// Scheduling changes that max-speed applies on the Vulkan decode path, with their safety notes.
+pub fn speed_changes() -> Vec<&'static str> {
+    vec!["stage(): skip fence wait before writing an idle staging buffer; begin() still waits before recording, so GPU ordering is unchanged"]
+}
+
+/// Active decode-path settings for `check` and diagnostics.
+pub fn decode_settings() -> crate::json::Json {
+    let on = max_speed_active();
+    let changes: Vec<crate::json::Json> = if on { speed_changes().into_iter().map(crate::json::Json::from).collect() } else { Vec::new() };
+    crate::json::Json::obj()
+        .set("route", "vulkan")
+        .set("max_speed", on)
+        .set("staging_mib", (STAGING >> 20) as f64)
+        .set("stage_pre_wait", if on { "elided" } else { "fence wait" })
+        .set("sync_all_barriers", std::env::var("LMX_SYNC").is_ok())
+        .set("submit", "submit_wait per decode step; submit_flip double-buffer available")
+        .set("changes", changes)
+}
+
+/// Logs once per process, under scope `speed`, that max-speed engaged on a Vulkan device.
+fn announce_speed(device: &str) {
+    if !max_speed_active() {
+        return;
+    }
+    SPEED_LOGGED.call_once(|| {
+        crate::diaglog::log("info", SPEED_SCOPE, format!("max-speed engaged on Vulkan device {device}: {}", speed_changes().join("; ")), decode_settings());
+    });
+}
+
 pub struct Gpu {
     pub dev: ash::Device,
     queue: vk::Queue,
@@ -255,6 +309,7 @@ impl Gpu {
             g.mvi_d = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
             g.mvi_s = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
         }
+        announce_speed(&g.name);
         Ok(g)
     }
 
@@ -549,7 +604,10 @@ impl Gpu {
         if self.stage_used + total as u64 > STAGING {
             self.flush_stage()?;
         }
-        if self.stage_used == 0 {
+        // Max-speed: the staging buffer is read only by copies inside a submit_wait'd flush, so it is
+        // idle here even while a compute submit runs. Skip the fence wait; begin() below still waits
+        // before recording the copy, so GPU ordering and the copied bytes are unchanged.
+        if self.stage_used == 0 && !max_speed_active() {
             self.wait()?;
         }
         let (sbuf, sptr) = {

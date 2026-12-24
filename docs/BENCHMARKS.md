@@ -177,3 +177,85 @@ Add these fields to the A/B record for each pair:
 Use the switch counts to judge the route comparison. If the CUDA leg has switches and the
 Vulkan leg has none, the timing difference may come from the route mix, not from the CUDA kernel
 alone. Report the timing with the switch counts beside it.
+
+## Max-speed A/B procedure
+
+Use this procedure to compare batch width and the `max-speed` tuner preset on the GTX 1050 Ti (4 GiB).
+It extends the route A/B above: keep `LMX_CUDA` fixed while you vary batching and tuning.
+
+### Knobs under test
+
+| Knob | Values | Source |
+|------|--------|--------|
+| `LMX_MAX_BATCH` | `1`, `2`, `auto` | `engine/src/runtime.rs` `max_batch()`. Default 2, clamped 1 to 8. `auto` is not a parsed value: it falls back to the default `2`. Treat "auto" as "variable unset", and record it as `unset` |
+| `LM_TUNE_PRESET` | `balanced`, `max-speed` | `engine/src/tuner.rs` `ENV_KNOBS` |
+| `LM_MAX_SPEED` | `0`, `1` | `engine/src/tuner.rs` `ENV_KNOBS`, CLI `--max-speed=` |
+
+`LMX_MAX_BATCH` and the tuner knobs are independent. Set one per leg and keep the other fixed.
+
+Batch legs (preset fixed at `balanced`):
+
+1. `LMX_MAX_BATCH=1`: single-stream layout. This is the baseline. SETUP.md says to use it on 4 GiB.
+2. `LMX_MAX_BATCH=2`: the default.
+3. `LMX_MAX_BATCH` unset: "auto" in this table. Record the startup `batch=` value, which must read `2`.
+
+Preset legs (`LMX_MAX_BATCH=1` fixed, so batching does not confound the preset):
+
+4. `LM_TUNE_PRESET=balanced` (or `LM_MAX_SPEED=0`).
+5. `LM_TUNE_PRESET=max-speed` (or `LM_MAX_SPEED=1`).
+
+Run each leg from a cold start. Use the same model file, prompt, thread count and `LMX_CUDA` value
+across legs. Run at least three repeats per leg and keep the order randomized or alternated.
+
+### Diaglog scopes to capture
+
+Scope names below are the ones the engine emits. `batch_sched` and `speed` are not engine scopes, so the table maps them to the real ones.
+
+| Scope | What it shows | Where it comes from |
+|-------|---------------|---------------------|
+| `engine` | Continuous-batching scheduler line `continuous batching: up to N sequence(s) at once`. Use this in place of `batch_sched` | `ipc::log` routes to scope `engine` (`engine/src/ipc.rs`) |
+| `engine` startup line | `batch=` and `LMX_MAX_BATCH=` values, with `cuda_policy` | `engine/src/runtime.rs` startup log, via `ipc::log` |
+| `tuner` | Knob resolution, including `preset=` and `max_speed=` in the `tuning knobs:` line | `engine/src/tuner.rs` |
+| `bench_ab` | The decode regression verdict (`warn` on regression, else `info`). Use this in place of `speed` | `BENCH_AB_SCOPE` in `engine/src/tuner.rs` |
+| `cuda_gemm` | `route switch`, `skip, using vulkan`, `error`, `weight cache cap` | `CUDA_GEMM_SCOPE` in `engine/src/gpu.rs` |
+| `cuda_prefill` | `prefill route=` line | `CUDA_SCOPE` in `engine/src/runtime.rs` |
+
+Capture with `diag_logs` filtered by `scope`, or from stderr. Save the full ring for each leg, not just the filtered lines.
+
+### Expected Pascal outcomes
+
+These are predictions to test, not measured results.
+
+- Decode is memory-bandwidth-bound on the 1050 Ti (about 112 GB/s). Each decoded token reads the
+  weights once, so the batch width gives little decode speed-up. Expect `LMX_MAX_BATCH=2` to be close to
+  `1` on single-turn decode, and to help only when two turns are active at once.
+- Gains from batching should come from fewer drains of the GPU queue, not from faster kernels. A drain
+  happens at the Vulkan-to-CUDA switch (`engine/src/gpu.rs`, `cuda_dense_mm`). So a leg with fewer
+  `route switch` lines should show equal or better throughput. A leg with more switches is suspect.
+- `max-speed` picks the fastest fitting pack by `tok_s_high` (`tuner.rs` `best_plan`). Expect it to pick a
+  smaller or more aggressive variant. It may trade quality for speed, so record the chosen model variant
+  and mode from the `tuner` scope.
+- A `bench_ab` `warn` in any leg means decode regressed beyond the threshold. Treat that leg as a finding.
+
+### Recording template
+
+Copy this block for each leg. Fill all fields.
+
+```
+Leg:                   <name, e.g. batch-2 / max-speed-on>
+Commit:                <engine commit>
+Model:                 <file name, checksum>
+Prompt / threads:      <prompt id>, <thread count>
+LMX_CUDA:              <value>
+LMX_MAX_BATCH:         <value or unset>; startup batch= <value>
+LM_TUNE_PRESET:        <balanced | max-speed>; LM_MAX_SPEED <value>
+Chosen plan:           <variant, mode, tok_s_high from tuner scope>
+Prefill tok/s:         <r1, r2, r3>  median <x>
+Decode tok/s:          <r1, r2, r3>  median <x>
+route switch count:    <n>; first <kind rows cols n>; last <kind rows cols n>
+skip reasons:         <distinct list>
+error lines:          <none | list>; route tripped: <yes/no>
+bench_ab verdict:      <info | warn>
+Notes:                 <unexplained switches, VRAM or RSS observations>
+```
+

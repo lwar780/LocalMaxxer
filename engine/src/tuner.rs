@@ -797,9 +797,19 @@ fn plan_json(p: &Plan) -> Json {
         .set("download_gb", p.download_gb)
 }
 
+/// Pushes the resolved knobs into the GPU scheduler (gpu.rs). Logs under scope `speed` when
+/// max-speed is on. Only scheduling changes; no numerical behaviour depends on it.
+pub fn apply_to_gpu(k: &Knobs) {
+    crate::gpu::set_max_speed(k.max_speed);
+    if k.max_speed {
+        diaglog::log("info", "speed", format!("max-speed knob active: {}", crate::gpu::speed_changes().join("; ")), crate::gpu::decode_settings());
+    }
+}
+
 /// `check` subcommand report: hardware, tier, budget, knobs, and for every
 /// catalog model the chosen plan with a per-field explanation.
 pub fn check_report(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs) -> Json {
+    apply_to_gpu(k);
     log_knobs(k, "tuner.check");
     let b = Budget::with_knobs(hw, bench, k);
     let t = tier(hw, &b);
@@ -826,7 +836,7 @@ pub fn check_report(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs) -> Js
         .set("hardware", hw.to_json())
         .set("benchmarked", bench.is_some())
         .set("budget", b.to_json())
-        .set("knobs", k.to_json())
+        .set("decode_path", crate::gpu::decode_settings())
         .set("models", models)
 }
 
