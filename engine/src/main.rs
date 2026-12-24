@@ -153,6 +153,22 @@ fn context_of(msg: &Json) -> usize {
     msg.num_of("context").map(|v| (v as usize).clamp(2048, 1 << 20)).unwrap_or(DEFAULT_CONTEXT)
 }
 
+/// LMX_TURBO is off when unset or set to 0/false/no/off. Any other value is on.
+fn lmx_turbo_value() -> Option<String> {
+    let v = std::env::var("LMX_TURBO").ok()?.trim().to_string();
+    (!matches!(v.to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off")).then_some(v)
+}
+
+/// Turbo draft mode requested by LMX_TURBO (boolean-on or a drafter path).
+fn lmx_turbo_on() -> bool {
+    lmx_turbo_value().is_some()
+}
+
+/// Drafter directory from LMX_TURBO when the value is a path (not a boolean word).
+fn lmx_turbo_path() -> Option<String> {
+    lmx_turbo_value().filter(|v| !matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
 fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: bool) -> Result<(), String> {
     if lock(state).model.as_ref().map(|m| m.id == id && m.context == context && m.turbo == turbo && (variant.is_none() || m.variant.as_deref() == variant)).unwrap_or(false) {
         return Ok(());
@@ -797,7 +813,7 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
             Some((i, budget)) => {
                 let t_up = std::time::Instant::now();
                 let ctx = std::env::var("LMX_CTX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32768);
-                match gmodel::GpuModel::load(std::sync::Arc::clone(&model), i, ctx, budget, std::env::var("LMX_TURBO").is_ok()) {
+                match gmodel::GpuModel::load(std::sync::Arc::clone(&model), i, ctx, budget, lmx_turbo_on()) {
                     Ok(mut g) => {
                         g.start_warm(std::env::var("LMX_WARMWAIT").is_ok());
                         eprintln!("GPU: {} · {:.2} GB in VRAM ({} expert cache slots) uploaded in {:.1}s", g.g.name, g.g.vram_used as f64 / 1e9, g.cached_experts().1, t_up.elapsed().as_secs_f64());
@@ -814,7 +830,7 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
     } else {
         None
     };
-    if let (Some(g), Ok(dir)) = (gm.as_mut(), std::env::var("LMX_TURBO")) {
+    if let (Some(g), Some(dir)) = (gm.as_mut(), lmx_turbo_path()) {
         let t = std::time::Instant::now();
         g.attach_drafter(std::path::Path::new(&dir))?;
         eprintln!("drafter attached in {:.1}s (tap mode {})", t.elapsed().as_secs_f64(), g.tap_mode);

@@ -18,6 +18,8 @@ enum Mem {
     Upload,
     Readback,
     Mailbox,
+    /// Host-visible, non-device-local memory (system heap). Slower than VRAM, faster than CPU streaming.
+    Shared,
 }
 
 impl Mem {
@@ -27,6 +29,7 @@ impl Mem {
             Mem::Upload => "upload (host-visible)",
             Mem::Readback => "readback (host-visible)",
             Mem::Mailbox => "mailbox (host-visible)",
+            Mem::Shared => "shared heap (host-visible, non-device-local)",
         }
     }
 }
@@ -53,6 +56,40 @@ static VRAM_CAP: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| match st
 /// Device-local allocation cap in bytes from `LMX_VRAM_CAP_MB`; 0 means auto (no cap).
 pub fn vram_cap_bytes() -> u64 {
     *VRAM_CAP
+}
+
+/// Env knob: `LMX_SHARED_HEAP=off` disables the shared-heap fallback for weight/expert buffers. Default on.
+pub const SHARED_HEAP_ENV: &str = "LMX_SHARED_HEAP";
+static SHARED_HEAP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| match std::env::var(SHARED_HEAP_ENV) {
+    Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no" | "disable" | "disabled"),
+    Err(_) => true,
+});
+
+/// Whether weight/expert buffers may fall back to the shared (host-visible, non-device-local) heap.
+pub fn shared_heap_enabled() -> bool {
+    *SHARED_HEAP
+}
+
+/// Memory types that are host-visible and not device-local, as `(type index, heap index, heap bytes)`.
+fn shared_heap_types(mem: &vk::PhysicalDeviceMemoryProperties) -> Vec<(u32, u32, u64)> {
+    (0..mem.memory_type_count)
+        .filter_map(|i| {
+            let t = mem.memory_types[i as usize];
+            let heap = mem.memory_heaps[t.heap_index as usize];
+            let shared = t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                && !t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                && !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+            shared.then_some((i, t.heap_index, heap.size))
+        })
+        .collect()
+}
+
+/// Total bytes across device-local heaps.
+fn device_local_bytes(mem: &vk::PhysicalDeviceMemoryProperties) -> u64 {
+    (0..mem.memory_heap_count as usize)
+        .filter(|&h| mem.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .map(|h| mem.memory_heaps[h].size)
+        .sum()
 }
 
 /// Applies the knob to a discovered VRAM budget: `full` when auto, otherwise the smaller of the two.
@@ -216,6 +253,7 @@ pub struct Gpu {
     staging: Option<Buf>,
     owned: Vec<Buf>,
     arena: Vec<(u64, u64, u64)>,
+    shared_arena: Vec<(u64, u64, u64)>,
     pub name: String,
     pub vram_used: u64,
     recording: bool,
@@ -371,7 +409,8 @@ impl Gpu {
         let alt = (cbs[1], fence2, false);
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| fail("vkCreatePipelineLayout", e))?;
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, tag: None, _vkc: vkc };
+        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), shared_arena: Vec::new(), name, vram_used: 0, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, tag: None, _vkc: vkc };
+        g.log_shared_heap_types();
         if vram_cap_bytes() > 0 {
             crate::diaglog::log("info", VK_ALLOC_SCOPE, format!("{VRAM_CAP_ENV}={} MiB: device-local allocations capped for {label}", vram_cap_bytes() >> 20), crate::json::Json::Null);
         }
@@ -560,6 +599,7 @@ impl Gpu {
                 .filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED))
                 .or_else(|| find_type(&self.mem, bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD, vk::MemoryPropertyFlags::DEVICE_LOCAL).filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD)))
                 .or_else(|| find_type(&self.mem, bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
+            Mem::Shared => find_type(&self.mem, bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL),
             Mem::Readback => find_type(&self.mem, bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
                 .filter(|&i| self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::HOST_CACHED))
                 .or_else(|| find_type(&self.mem, bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
@@ -605,8 +645,8 @@ impl Gpu {
     /// Device-local chunk allocation with halving fallback: when `want` does not fit, retry with half the size,
     /// recursively, never below `floor` (the request itself, since a smaller chunk could not hold it).
     /// Only allocation failures split; any other error is returned at once.
-    fn alloc_split(&mut self, want: u64, floor: u64) -> Result<(Buf, u64), String> {
-        match self.alloc_raw(want, Mem::Device) {
+    fn alloc_split(&mut self, kind: Mem, want: u64, floor: u64) -> Result<(Buf, u64), String> {
+        match self.alloc_raw(want, kind) {
             Ok(b) => Ok((b, want)),
             Err(e) if want > floor && e.contains("allocate") => {
                 let next = (want / 2).max(floor);
@@ -616,7 +656,7 @@ impl Gpu {
                     format!("{want} B chunk did not fit; splitting to {next} B (floor {floor} B)"),
                     crate::json::Json::obj().set("from_bytes", want).set("to_bytes", next).set("floor_bytes", floor),
                 );
-                self.alloc_split(next, floor)
+                self.alloc_split(kind, next, floor)
             }
             Err(e) => Err(e),
         }
@@ -685,23 +725,93 @@ impl Gpu {
         }
     }
 
-    pub fn arena_alloc(&mut self, size: u64) -> Result<(u64, vk::Buffer, u64), String> {
-        let size = (size + 255) & !255;
-        for (idx, a) in self.arena.iter_mut().enumerate() {
+    /// Shared-heap type index (host-visible, non-device-local), if the device exposes one.
+    fn shared_type_index(&self) -> Option<u32> {
+        self.memory_type_for(Mem::Shared, u32::MAX)
+    }
+
+    /// Logs the shared memory types found at init under `vulkan_alloc` / `shared_heap`.
+    fn log_shared_heap_types(&self) {
+        if !shared_heap_enabled() {
+            crate::diaglog::log("info", VK_ALLOC_SCOPE, format!("shared_heap: disabled by {SHARED_HEAP_ENV}=off"), crate::json::Json::obj().set("step", "shared_heap"));
+            return;
+        }
+        let types = shared_heap_types(&self.mem);
+        if types.is_empty() {
+            crate::diaglog::log("info", VK_ALLOC_SCOPE, "shared_heap: no host-visible non-device-local memory type; fallback unavailable".to_string(), crate::json::Json::obj().set("step", "shared_heap"));
+        }
+        for (ty, heap, size) in types {
+            crate::diaglog::log(
+                "info",
+                VK_ALLOC_SCOPE,
+                format!("shared_heap: memory type {ty} heap {heap} size {} MiB", size >> 20),
+                crate::json::Json::obj().set("step", "shared_heap").set("memory_type", ty).set("heap", heap).set("heap_bytes", size),
+            );
+        }
+    }
+
+    /// True when device-local usage plus `size` would cross 90% of the device-local budget (or the VRAM cap).
+    fn device_pressure(&self, size: u64) -> bool {
+        let budget = device_local_bytes(&self.mem);
+        let cap = vram_cap_bytes();
+        let lim = if cap > 0 { cap.min(budget) } else { budget };
+        lim > 0 && self.vram_used.saturating_add(size) > lim / 10 * 9
+    }
+
+    /// Returns a placement from an existing chunk of the given kind, if one has room.
+    fn arena_hit(&mut self, kind: Mem, size: u64) -> Option<(u64, vk::Buffer, u64)> {
+        let list = if kind == Mem::Shared { &mut self.shared_arena } else { &mut self.arena };
+        for a in list.iter_mut() {
             if a.1 + size <= a.2 {
                 let off = a.1;
                 a.1 += size;
                 let b = &self.owned[a.0 as usize];
-                let _ = idx;
-                return Ok((b.addr + off, b.buf, off));
+                return Some((b.addr + off, b.buf, off));
             }
         }
-        let (b, chunk) = self.alloc_split(ARENA_CHUNK.max(size), size)?;
+        None
+    }
+
+    /// Places `size` bytes in a shared-heap chunk, allocating a new chunk when needed.
+    fn arena_alloc_shared(&mut self, size: u64, why: &str) -> Result<(u64, vk::Buffer, u64), String> {
+        if let Some(hit) = self.arena_hit(Mem::Shared, size) {
+            return Ok(hit);
+        }
+        let heap = self.shared_type_index().map(|t| self.mem.memory_types[t as usize].heap_index).unwrap_or(u32::MAX);
+        let (b, chunk) = self.alloc_split(Mem::Shared, ARENA_CHUNK.max(size), size)?;
         let addr = b.addr;
         let buf = b.buf;
+        crate::diaglog::log(
+            "info",
+            VK_ALLOC_SCOPE,
+            format!("shared_heap: new {} MiB chunk in heap {heap} for {size} B weight buffer ({why})", chunk >> 20),
+            crate::json::Json::obj().set("step", "shared_heap").set("size", size).set("chunk_bytes", chunk).set("heap", heap).set("reason", why),
+        );
         self.owned.push(b);
-        self.arena.push(((self.owned.len() - 1) as u64, size, chunk));
+        self.shared_arena.push(((self.owned.len() - 1) as u64, size, chunk));
         Ok((addr, buf, 0))
+    }
+
+    pub fn arena_alloc(&mut self, size: u64) -> Result<(u64, vk::Buffer, u64), String> {
+        let size = (size + 255) & !255;
+        if let Some(hit) = self.arena_hit(Mem::Device, size) {
+            return Ok(hit);
+        }
+        let shared = shared_heap_enabled() && self.shared_type_index().is_some();
+        if shared && self.device_pressure(size) {
+            return self.arena_alloc_shared(size, "device-local heap at high usage");
+        }
+        match self.alloc_split(Mem::Device, ARENA_CHUNK.max(size), size) {
+            Ok((b, chunk)) => {
+                let addr = b.addr;
+                let buf = b.buf;
+                self.owned.push(b);
+                self.arena.push(((self.owned.len() - 1) as u64, size, chunk));
+                Ok((addr, buf, 0))
+            }
+            Err(e) if shared => self.arena_alloc_shared(size, &format!("device-local allocation failed: {e}")),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn upload(&mut self, dst: vk::Buffer, dst_off: u64, data: &[u8]) -> Result<(), String> {

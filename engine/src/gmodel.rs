@@ -1944,6 +1944,7 @@ impl GpuModel {
         cand.sort_by(|a, b| self.counts[*b].total_cmp(&self.counts[*a]).then((a % ne).cmp(&(b % ne))).then(a.cmp(b)));
         let cpu = Arc::clone(&self.cpu);
         let mut picks: Vec<(usize, usize)> = Vec::new();
+        let lookahead = self.prefetch_ahead(max);
         let mut ahead: Vec<usize> = Vec::new();
         for key in cand {
             if picks.len() < max && !free.iter().all(|f| f.is_empty()) {
@@ -1952,7 +1953,7 @@ impl GpuModel {
                     continue;
                 }
             }
-            if ahead.len() >= max {
+            if ahead.len() >= lookahead {
                 break;
             }
             ahead.push(key);
@@ -1972,6 +1973,27 @@ impl GpuModel {
             crate::os::release(&cpu.expert_bytes(key / ne, key % ne));
         }
         Ok(picks.len())
+    }
+
+    /// Lookahead (experts hinted ahead of the current picks) for `warm_step`.
+    /// Only when the RAM cache is active under max-speed: cached blobs are cheap to fetch, so the
+    /// lookahead defaults to twice the per-step budget. `LMX_PREFETCH_AHEAD` overrides it (clamped to
+    /// 1..=256, never below the budget). With the cache inactive the lookahead is exactly `max`, as before.
+    fn prefetch_ahead(&self, max: usize) -> usize {
+        if self.xcache.is_none() || !crate::runtime::speed_active() {
+            return max;
+        }
+        let ahead = std::env::var("LMX_PREFETCH_AHEAD")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(max.saturating_mul(2))
+            .clamp(1, 256)
+            .max(max);
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::diaglog::log("info", "speed", format!("prefetch lookahead: {ahead} experts per step (budget {max}, RAM expert cache active)"), crate::json::Json::Null);
+        }
+        ahead
     }
 
     /// Expert blob via the RAM cache; `None` when the cache is disabled (direct mmap load).

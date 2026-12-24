@@ -774,7 +774,28 @@ fn log_offload(plan: &OffloadPlan, prefill: &PrefillPlan) {
     );
 }
 
+/// Resolves the turbo (drafter) flag for a load. `LMX_TURBO=0` (also false/no/off) always disables it.
+/// Otherwise an explicit request is honored; when it is absent, turbo defaults on iff max-speed is active
+/// and a drafter dir exists. Max-speed inactive keeps turbo off. Decision is logged under scope `speed`.
+fn effective_turbo(id: &str, requested: bool) -> bool {
+    let env = std::env::var("LMX_TURBO").ok().map(|v| v.trim().to_ascii_lowercase());
+    if matches!(env.as_deref(), Some("0" | "false" | "no" | "off")) {
+        diaglog::log("info", "speed", format!("turbo off for {id}: LMX_TURBO=0"), Json::Null);
+        return false;
+    }
+    if requested {
+        return true;
+    }
+    if !speed_active() {
+        return false;
+    }
+    let found = drafter_dir(id).is_some();
+    diaglog::log("info", "speed", format!("turbo default {} for {id}: max-speed active, drafter {}", if found { "on" } else { "off" }, if found { "found" } else { "missing" }), Json::Null);
+    found
+}
+
 pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turbo: bool) -> Result<(Engine, Option<String>), String> {
+    let turbo = effective_turbo(id, turbo);
     let tdir = if turbo { drafter_dir(id) } else { None };
     if turbo && tdir.is_none() {
         let checked = models_dir().join(id).join("turbo");
