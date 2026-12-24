@@ -602,7 +602,7 @@ pub fn recommend_with(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs) -> 
     log_knobs(k, "tuner.recommend");
     let b = Budget::with_knobs(hw, bench, k);
     let t = tier(hw, &b);
-    let mut models: Vec<(ModelSpec, Option<Plan>)> = catalog::MODELS.iter().map(|m| (*m, best_plan(m, &b))).collect();
+    let mut models: Vec<(ModelSpec, Option<Plan>)> = catalog::models().iter().map(|m| (*m, best_plan(m, &b))).collect();
 
     let best = models
         .iter()
@@ -803,7 +803,7 @@ pub fn check_report(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs) -> Js
     log_knobs(k, "tuner.check");
     let b = Budget::with_knobs(hw, bench, k);
     let t = tier(hw, &b);
-    let models: Vec<Json> = catalog::MODELS
+    let models: Vec<Json> = catalog::models()
         .iter()
         .map(|m| {
             let p = best_plan(m, &b);
@@ -854,7 +854,7 @@ pub fn check_text(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs) -> Stri
         if b.threads == 0 { "auto".to_string() } else { b.threads.to_string() },
         k.gpu_expert_cap
     ));
-    for m in catalog::MODELS {
+    for m in catalog::models() {
         match best_plan(m, &b) {
             Some(p) => {
                 s.push_str(&format!(
@@ -926,7 +926,7 @@ pub fn self_rss_gib() -> Option<f64> {
 pub fn benchmark_report(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs, g: &GenStats) -> Json {
     let b = Budget::with_knobs(hw, bench, k);
     let tok = g.tok_s();
-    let pred = catalog::MODELS.iter().find(|m| m.id == g.model_id.as_str()).and_then(|m| best_plan(m, &b));
+    let pred = catalog::models().iter().find(|m| m.id == g.model_id.as_str()).and_then(|m| best_plan(m, &b));
     let ratio = pred.as_ref().filter(|p| p.tok_s_high > 0.0).map(|p| tok / p.tok_s_high);
     let j = Json::obj()
         .set("model", g.model_id.as_str())
@@ -955,7 +955,7 @@ pub fn benchmark_report(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs, g
 /// Plain-text version of `benchmark_report`.
 pub fn benchmark_text(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs, g: &GenStats) -> String {
     let b = Budget::with_knobs(hw, bench, k);
-    let pred = catalog::MODELS.iter().find(|m| m.id == g.model_id.as_str()).and_then(|m| best_plan(m, &b));
+    let pred = catalog::models().iter().find(|m| m.id == g.model_id.as_str()).and_then(|m| best_plan(m, &b));
     let mut s = format!("Benchmark: {} [{}]\n", g.model_id, if g.pack_id.is_empty() { "-" } else { g.pack_id.as_str() });
     s.push_str(&format!("  tok/s     {:.2}  ({} tokens in {:.2}s)\n", g.tok_s(), g.tokens, g.decode_s));
     s.push_str(&format!("  TTFT      {:.2}s\n", g.ttft_s));
@@ -996,7 +996,7 @@ pub fn simulate(vram: f64, ram: f64, gpu_bw: f64, ram_bw: f64, pcie: f64) -> Str
         "Simulated PC: {vram:.1} GB usable VRAM ({gpu_bw:.0} GB/s), {ram:.0} GB RAM ({ram_bw:.0} GB/s, {:.1} GB for models), PCIe {pcie:.1} GB/s\n",
         b.ram_budget_gib
     );
-    for m in catalog::MODELS {
+    for m in catalog::models() {
         match best_plan(m, &b) {
             Some(p) => out.push_str(&format!(
                 "  {:<18} {:<9} {:<15} {:>4.0}-{:<4.0} tok/s  experts on GPU {:>3.0}% (hits ~{:>2.0}%)  RAM {:>4.1} GB  8K paste ~{:.0}s\n",

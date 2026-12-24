@@ -9,6 +9,7 @@ pub struct Buf {
     pub mem: vk::DeviceMemory,
     pub addr: u64,
     pub ptr: *mut u8,
+    pub size: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -299,7 +300,7 @@ impl Gpu {
             if !host {
                 self.vram_used += req.size;
             }
-            Ok(Buf { buf, mem, addr, ptr })
+            Ok(Buf { buf, mem, addr, ptr, size })
         }
     }
 
@@ -878,7 +879,104 @@ pub fn mm_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: 
     }
 }
 
+// CUDA-first dense prefill GEMM hook (policy: runtime::plan_prefill, LMX_CUDA). Only a dense
+// f32 weight with a batched activation (n >= 2) can take the CUDA route. Decode GEMVs (n == 1),
+// quantized or bf16 weights, and strided shapes stay on Vulkan; MoE never reaches this function.
+// Any CUDA error trips the route for the rest of the process, logs under scope `cuda_gemm`,
+// and the caller runs the existing Vulkan kernel.
+const CUDA_GEMM_SCOPE: &str = "cuda_gemm";
+static CUDA_GEMM_PLAN: std::sync::LazyLock<crate::runtime::PrefillPlan> =
+    std::sync::LazyLock::new(|| crate::runtime::plan_prefill(crate::runtime::CudaFirst::from_env(), true));
+static CUDA_GEMM_TRIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CUDA_GEMM_SKIPS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+// Host copies of Wᵀ (cols x rows, row-major), keyed by the weight's device address. Filled once per weight.
+static CUDA_GEMM_WT: std::sync::Mutex<Option<HashMap<u64, Vec<f32>>>> = std::sync::Mutex::new(None);
+
+fn cuda_gemm_skip(reason: &'static str, w: &GpuWeight, n: usize) {
+    let mut seen = CUDA_GEMM_SKIPS.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&reason) {
+        return;
+    }
+    seen.push(reason);
+    crate::diaglog::log(
+        "info",
+        CUDA_GEMM_SCOPE,
+        format!("skip, using vulkan: {reason}"),
+        crate::json::Json::obj().set("kind", w.kind).set("rows", w.rows).set("cols", w.cols).set("n", n),
+    );
+}
+
+/// Device buffer and byte offset holding `[addr, addr + len)`, if one owned buffer contains it.
+fn device_region(g: &Gpu, addr: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+    g.owned.iter().find(|b| addr >= b.addr && addr - b.addr + len <= b.size).map(|b| (b.buf, addr - b.addr))
+}
+
+/// Dense f32 `Y = X · Wᵀ` through `cuda::prefill_gemm`. Synchronises the Vulkan queue, reads X
+/// and the cached Wᵀ back, and writes Y to its device buffer. `g` is left ready to record.
+fn cuda_dense_mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize) -> Result<(), String> {
+    let (rows, cols) = (w.rows, w.cols);
+    let mut guard = CUDA_GEMM_WT.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if !cache.contains_key(&w.qs) {
+        g.submit_wait()?;
+        let (wb, woff) = device_region(g, w.qs, (rows * cols * 4) as u64).ok_or("weight outside device memory")?;
+        let wr = g.download_f32(wb, woff, rows * cols)?;
+        let mut wt = vec![0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                wt[c * rows + r] = wr[r * cols + c];
+            }
+        }
+        cache.insert(w.qs, wt);
+    }
+    let wt = &cache[&w.qs];
+    g.submit_wait()?;
+    let (xb, xoff) = device_region(g, x, (n * cols * 4) as u64).ok_or("activation outside device memory")?;
+    let xh = g.download_f32(xb, xoff, n * cols)?;
+    let mut yh = vec![0f32; n * rows];
+    crate::cuda::prefill_gemm(n, rows, cols, 1.0, &xh, wt, 0.0, &mut yh).map_err(|e| e.to_string())?;
+    let (yb, yoff) = device_region(g, y, (n * rows * 4) as u64).ok_or("output outside device memory")?;
+    let bytes: Vec<u8> = yh.iter().flat_map(|v| v.to_le_bytes()).collect();
+    g.upload(yb, yoff, &bytes)
+}
+
+/// Returns true when the CUDA route computed this GEMM. False means: run the Vulkan kernel.
+fn try_cuda_dense_mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) -> bool {
+    let plan = &*CUDA_GEMM_PLAN;
+    if plan.route != crate::runtime::PrefillRoute::Cuda || CUDA_GEMM_TRIPPED.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    if n < 2 {
+        return false;
+    }
+    if w.kind != "mv_f32" {
+        cuda_gemm_skip("weight is quantized or bf16, not dense f32", w, n);
+        return false;
+    }
+    if w.rows == 0 || w.cols == 0 || (x_stride != 0 && x_stride != w.cols) {
+        cuda_gemm_skip("shape does not match a dense GEMM", w, n);
+        return false;
+    }
+    match cuda_dense_mm(g, w, x, y, n) {
+        Ok(()) => true,
+        Err(e) => {
+            CUDA_GEMM_TRIPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::diaglog::log(
+                "error",
+                CUDA_GEMM_SCOPE,
+                format!("gemm {n}x{}x{} failed, using {}: {e}", w.rows, w.cols, plan.fallback),
+                crate::json::Json::obj().set("error", e.to_string()).set("fallback", plan.fallback),
+            );
+            g.begin();
+            false
+        }
+    }
+}
+
 pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) {
+    if try_cuda_dense_mm(g, w, x, y, n, x_stride) {
+        return;
+    }
     if w.kind == "mv_q40" {
         mm_tiled(g, w, x, y, n, x_stride, w.rows, false);
         return;

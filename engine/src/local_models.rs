@@ -2,11 +2,11 @@
 //!
 //! - Canonical `LocalVariant` / `LocalCatalog` types, parsed from JSON with `crate::json`.
 //! - `discover_local` scans `<models>/<model>/` for catalog files and per-variant manifests.
-//! - `verify_manifest` checks shard presence, sizes and GGUF headers, with human-readable reasons.
+//! - `verify_manifest` checks shard presence, sizes, GGUF headers, split-set completeness and optional SHA-256, with human-readable reasons.
 //! - `explain_missing` renders the exact checked paths and the failing condition.
 //! - `parse_explicit_gguf_arg` reads `--gguf` / `--model-path` overrides.
 //!
-//! std + `crate::json` only. SHA-256 is parsed and carried but not computed (no hash dep).
+//! std + `crate::json` only. SHA-256 is computed in-tree (no hash dep). Split sets are matched by llama.cpp naming (`<stem>-NNNNN-of-NNNNN.gguf`).
 //! Not yet wired into main.rs / runtime.rs.
 #![allow(dead_code)]
 
@@ -69,6 +69,8 @@ pub enum FileStatus {
     Missing,
     SizeMismatch { expected: u64, actual: u64 },
     BadGguf(String),
+    /// Full-file SHA-256 differs from the manifest digest (both lowercase hex).
+    DigestMismatch { expected: String, actual: String },
     Unreadable(String),
 }
 
@@ -85,6 +87,10 @@ pub struct ManifestReport {
     pub files: Vec<FileCheck>,
     /// One human-readable line per failing condition. Empty means verified.
     pub problems: Vec<String>,
+    /// Sum of manifest sizes over all listed files.
+    pub expected_bytes: u64,
+    /// Sum of on-disk sizes over listed files that exist.
+    pub actual_bytes: u64,
 }
 
 impl ManifestReport {
@@ -409,7 +415,7 @@ fn is_gguf_name(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".gguf")
 }
 
-fn check_file(dir: &Path, name: &str, expected: u64) -> FileCheck {
+fn check_file(dir: &Path, name: &str, expected: u64, sha: Option<&str>) -> FileCheck {
     let path = dir.join(name);
     let status = match fs::metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileStatus::Missing,
@@ -419,11 +425,21 @@ fn check_file(dir: &Path, name: &str, expected: u64) -> FileCheck {
             expected,
             actual: md.len(),
         },
-        Ok(_) if is_gguf_name(name) => match check_gguf_header(&path) {
-            Ok(_) => FileStatus::Ok,
-            Err(why) => FileStatus::BadGguf(why),
-        },
-        Ok(_) => FileStatus::Ok,
+        Ok(_) => {
+            let header = if is_gguf_name(name) { check_gguf_header(&path).err() } else { None };
+            match (header, sha) {
+                (Some(why), _) => FileStatus::BadGguf(why),
+                (None, None) => FileStatus::Ok,
+                (None, Some(want)) => match sha256_file(&path) {
+                    Ok(got) if got == want => FileStatus::Ok,
+                    Ok(got) => FileStatus::DigestMismatch {
+                        expected: want.to_string(),
+                        actual: got,
+                    },
+                    Err(e) => FileStatus::Unreadable(e.to_string()),
+                },
+            }
+        }
     };
     FileCheck {
         name: name.to_string(),
@@ -448,24 +464,37 @@ fn reason(c: &FileCheck, expected: u64) -> String {
         }
         FileStatus::BadGguf(why) => format!("{} is not a valid GGUF file at {at}: {why}", c.name),
         FileStatus::Unreadable(why) => format!("{} cannot be read at {at}: {why}", c.name),
+        FileStatus::DigestMismatch { expected, actual } => {
+            format!("{} failed its SHA-256 check at {at}: expected {expected}, got {actual}", c.name)
+        }
     }
 }
 
 fn verify_variant(dir: &Path, v: &LocalVariant) -> ManifestReport {
     let mut files = Vec::with_capacity(v.files.len());
     let mut problems = Vec::new();
+    let mut expected_bytes: u64 = 0;
+    let mut actual_bytes: u64 = 0;
     for (i, name) in v.files.iter().enumerate() {
         let expected = v.expected_sizes.get(i).copied().unwrap_or(0);
-        let c = check_file(dir, name, expected);
+        let sha = v.sha256.get(i).and_then(|s| s.as_deref());
+        let c = check_file(dir, name, expected, sha);
+        expected_bytes = expected_bytes.saturating_add(expected);
+        if let Ok(md) = fs::metadata(&c.path) {
+            actual_bytes = actual_bytes.saturating_add(md.len());
+        }
         if c.status != FileStatus::Ok {
             problems.push(reason(&c, expected));
         }
         files.push(c);
     }
+    problems.extend(split_problems(&v.files));
     ManifestReport {
         dir: dir.to_path_buf(),
         files,
         problems,
+        expected_bytes,
+        actual_bytes,
     }
 }
 
@@ -479,6 +508,8 @@ pub fn verify_manifest(dir: &Path) -> ManifestReport {
             dir: dir.to_path_buf(),
             files: Vec::new(),
             problems: vec![e],
+            expected_bytes: 0,
+            actual_bytes: 0,
         },
     }
 }
@@ -581,6 +612,303 @@ pub fn parse_explicit_gguf_arg(args: &[String]) -> Option<PathBuf> {
     None
 }
 
+// ---------- split-shard sets ----------
+
+/// A llama.cpp split shard name: `<stem>-<index>-of-<total>.gguf`, both numbers zero-padded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SplitName {
+    pub stem: String,
+    pub index: u32,
+    pub total: u32,
+}
+
+/// Parse `<stem>-NNNNN-of-NNNNN.gguf`. Returns None for any other name.
+pub fn parse_split_name(name: &str) -> Option<SplitName> {
+    let base = name
+        .strip_suffix(".gguf")
+        .or_else(|| name.strip_suffix(".GGUF"))?;
+    let of = base.rfind("-of-")?;
+    let total_s = &base[of + 4..];
+    let before = &base[..of];
+    let idx_at = before.rfind('-')?;
+    let idx_s = &before[idx_at + 1..];
+    let stem = &before[..idx_at];
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if stem.is_empty() || !digits(idx_s) || !digits(total_s) {
+        return None;
+    }
+    let index: u32 = idx_s.parse().ok()?;
+    let total: u32 = total_s.parse().ok()?;
+    if index == 0 || total == 0 || index > total {
+        return None;
+    }
+    Some(SplitName {
+        stem: stem.to_string(),
+        index,
+        total,
+    })
+}
+
+/// Check that every split set among `names` is complete and self-consistent.
+/// Non-split names are ignored. Returns one problem line per defect.
+pub fn split_problems(names: &[String]) -> Vec<String> {
+    use std::collections::BTreeMap;
+    let mut groups: BTreeMap<String, (u32, Vec<u32>)> = BTreeMap::new();
+    let mut out = Vec::new();
+    for n in names {
+        let Some(s) = parse_split_name(n) else {
+            continue;
+        };
+        let g = groups.entry(s.stem.clone()).or_insert((s.total, Vec::new()));
+        if g.0 != s.total {
+            out.push(format!(
+                "split set {:?}: {n} declares {} shards but the set declares {}",
+                s.stem, s.total, g.0
+            ));
+            continue;
+        }
+        g.1.push(s.index);
+    }
+    for (stem, (total, mut idx)) in groups {
+        idx.sort_unstable();
+        let dup = idx.windows(2).any(|w| w[0] == w[1]);
+        let missing: Vec<String> = (1..=total)
+            .filter(|i| idx.binary_search(i).is_err())
+            .map(|i| format!("{i:05}-of-{total:05}"))
+            .collect();
+        if !missing.is_empty() {
+            out.push(format!(
+                "split set {stem:?} is incomplete: missing shard(s) {}",
+                missing.join(", ")
+            ));
+        }
+        if dup {
+            out.push(format!("split set {stem:?} lists a shard index more than once"));
+        }
+    }
+    out
+}
+
+// ---------- SHA-256 (std-only) ----------
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256_block(h: &mut [u32; 8], block: &[u8]) {
+    let mut w = [0u32; 64];
+    for (i, c) in block.chunks_exact(4).enumerate() {
+        w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let mut v = *h;
+    for i in 0..64 {
+        let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+        let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+        let t1 = v[7]
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+        let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+        let t2 = s0.wrapping_add(maj);
+        v[7] = v[6];
+        v[6] = v[5];
+        v[5] = v[4];
+        v[4] = v[3].wrapping_add(t1);
+        v[3] = v[2];
+        v[2] = v[1];
+        v[1] = v[0];
+        v[0] = t1.wrapping_add(t2);
+    }
+    for i in 0..8 {
+        h[i] = h[i].wrapping_add(v[i]);
+    }
+}
+
+/// Lowercase hex SHA-256 of a file, streamed in 1 MiB reads.
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut f = fs::File::open(path)?;
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut buf = vec![0u8; 1 << 20];
+    let mut pending: Vec<u8> = Vec::with_capacity(buf.len() + 64);
+    let mut total: u64 = 0;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        pending.extend_from_slice(&buf[..n]);
+        let full = pending.len() / 64 * 64;
+        for block in pending[..full].chunks_exact(64) {
+            sha256_block(&mut h, block);
+        }
+        pending.drain(..full);
+    }
+    pending.push(0x80);
+    while pending.len() % 64 != 56 {
+        pending.push(0);
+    }
+    pending.extend_from_slice(&total.wrapping_mul(8).to_be_bytes());
+    for block in pending.chunks_exact(64) {
+        sha256_block(&mut h, block);
+    }
+    Ok(h.iter().map(|w| format!("{w:08x}")).collect())
+}
+
+// ---------- manifest generation for imported GGUF dirs ----------
+
+/// Options for generated manifests. `sha256` hashes every shard (slow for large models).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ManifestOpts {
+    pub repo: Option<String>,
+    pub revision: Option<String>,
+    pub quant_label: Option<String>,
+    pub sha256: bool,
+}
+
+/// One GGUF file found in an imported directory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScannedShard {
+    pub file: String,
+    pub bytes: u64,
+    pub sha256: Option<String>,
+}
+
+/// List the `.gguf` files directly inside `dir`, sorted by name (split shards sort by index),
+/// reading each size and validating its GGUF header. Fails on any invalid file or an incomplete split set.
+pub fn scan_gguf_shards(dir: &Path, sha: bool) -> Result<Vec<ScannedShard>, String> {
+    let rd = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let mut names: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .map(|e| name_of(&e.path()))
+        .filter(|n| is_gguf_name(n) && safe_component(n))
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        return Err(format!("no .gguf files in {}", dir.display()));
+    }
+    let problems = split_problems(&names);
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let path = dir.join(&name);
+        check_gguf_header(&path).map_err(|why| format!("{name} is not a valid GGUF file: {why}"))?;
+        let bytes = fs::metadata(&path)
+            .map_err(|e| format!("cannot stat {name}: {e}"))?
+            .len();
+        let sha256 = if sha {
+            Some(sha256_file(&path).map_err(|e| format!("cannot hash {name}: {e}"))?)
+        } else {
+            None
+        };
+        out.push(ScannedShard {
+            file: name,
+            bytes,
+            sha256,
+        });
+    }
+    Ok(out)
+}
+
+fn shard_json(s: &ScannedShard) -> Json {
+    let mut fields = vec![
+        ("file".to_string(), Json::Str(s.file.clone())),
+        ("bytes".to_string(), Json::Num(s.bytes as f64)),
+    ];
+    if let Some(h) = &s.sha256 {
+        fields.push(("sha256".to_string(), Json::Str(h.clone())));
+    }
+    Json::Obj(fields)
+}
+
+/// Build downloader-style `manifest.json` text for `dir`: `{repo?, revision?, files:[{file, bytes, sha256?}]}`.
+/// Read back by `verify_manifest` through `variant_from_manifest`. Does not write to disk.
+pub fn build_manifest_json(dir: &Path, opts: &ManifestOpts) -> Result<String, String> {
+    let shards = scan_gguf_shards(dir, opts.sha256)?;
+    let mut fields = Vec::new();
+    if let Some(r) = &opts.repo {
+        fields.push(("repo".to_string(), Json::Str(r.clone())));
+    }
+    if let Some(r) = &opts.revision {
+        fields.push(("revision".to_string(), Json::Str(r.clone())));
+    }
+    fields.push((
+        "files".to_string(),
+        Json::Arr(shards.iter().map(shard_json).collect()),
+    ));
+    Ok(format!("{}\n", Json::Obj(fields)))
+}
+
+/// Build a variant-level catalog object (`LocalVariant` schema, read by `load_variant_dir`):
+/// `{id, model_id, quant_label, dir, files, expected_sizes, sha256, compat}`.
+pub fn build_variant_catalog_json(dir: &Path, model_id: &str, opts: &ManifestOpts) -> Result<String, String> {
+    if !safe_component(model_id) {
+        return Err(format!("model_id {model_id:?} must be a plain name"));
+    }
+    let id = name_of(dir);
+    let shards = scan_gguf_shards(dir, opts.sha256)?;
+    let files = Json::Arr(shards.iter().map(|s| Json::Str(s.file.clone())).collect());
+    let sizes = Json::Arr(shards.iter().map(|s| Json::Num(s.bytes as f64)).collect());
+    let shas = if opts.sha256 {
+        Json::Arr(
+            shards
+                .iter()
+                .map(|s| s.sha256.clone().map(Json::Str).unwrap_or(Json::Null))
+                .collect(),
+        )
+    } else {
+        Json::Null
+    };
+    let quant = opts.quant_label.clone().unwrap_or_else(|| id.clone());
+    let obj = Json::Obj(vec![
+        ("id".to_string(), Json::Str(id.clone())),
+        ("model_id".to_string(), Json::Str(model_id.to_string())),
+        ("quant_label".to_string(), Json::Str(quant)),
+        ("dir".to_string(), Json::Str(id)),
+        ("files".to_string(), files),
+        ("expected_sizes".to_string(), sizes),
+        ("sha256".to_string(), shas),
+        (
+            "compat".to_string(),
+            Json::Obj(vec![
+                ("gguf".to_string(), Json::Bool(true)),
+                ("auxiliary".to_string(), Json::Bool(false)),
+            ]),
+        ),
+    ]);
+    Ok(format!("{obj}\n"))
+}
+
+/// Generate `manifest.json` for `dir` and write it. Refuses to overwrite an existing manifest.
+pub fn write_generated_manifest(dir: &Path, opts: &ManifestOpts) -> Result<PathBuf, String> {
+    let target = dir.join(MANIFEST_FILE);
+    if target.exists() {
+        return Err(format!("{} already exists; refusing to overwrite", target.display()));
+    }
+    let text = build_manifest_json(dir, opts)?;
+    fs::write(&target, text).map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,9 +964,10 @@ mod tests {
             [b"<html>".as_slice(), &[b'x'; 22]].concat(),
         )
         .unwrap();
+        let ok_sha = sha256_file(&dir.join("ok.gguf")).unwrap();
         fs::write(
             dir.join(MANIFEST_FILE),
-            r#"{"repo":"r","revision":"v","files":[{"file":"ok.gguf","bytes":32,"sha256":"4923ec14f06b968b74d663e5949867d2d9c3bf13a20b8be1a9f9af39989b2bb0"},{"file":"short.gguf","bytes":32},{"file":"html.gguf","bytes":28},{"file":"gone.gguf","bytes":5}]}"#,
+            format!(r#"{{"repo":"r","revision":"v","files":[{{"file":"ok.gguf","bytes":32,"sha256":"{ok_sha}"}},{{"file":"short.gguf","bytes":32}},{{"file":"html.gguf","bytes":28}},{{"file":"gone.gguf","bytes":5}}]}}"#),
         )
         .unwrap();
         let r = verify_manifest(&dir);
@@ -694,5 +1023,49 @@ mod tests {
         assert_eq!(parse_explicit_gguf_arg(&a(&["--gguf"])), None);
         assert_eq!(parse_explicit_gguf_arg(&a(&["--gguf", "--other"])), None);
         assert_eq!(parse_explicit_gguf_arg(&a(&["run", "--model", "x"])), None);
+    }
+
+    #[test]
+    fn split_sets_generation_and_digest() {
+        assert_eq!(
+            parse_split_name("x-00002-of-00005.gguf"),
+            Some(SplitName { stem: "x".into(), index: 2, total: 5 })
+        );
+        assert_eq!(parse_split_name("x-00006-of-00005.gguf"), None);
+        assert_eq!(parse_split_name("plain.gguf"), None);
+
+        let root = tmp("split");
+        let dir = root.join("m").join("Q5");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("big-00001-of-00002.gguf"), gguf_bytes(40)).unwrap();
+        fs::write(dir.join("big-00002-of-00002.gguf"), gguf_bytes(24)).unwrap();
+        let opts = ManifestOpts {
+            repo: Some("r".into()),
+            revision: None,
+            quant_label: None,
+            sha256: true,
+        };
+        fs::write(dir.join(MANIFEST_FILE), build_manifest_json(&dir, &opts).unwrap()).unwrap();
+        let r = verify_manifest(&dir);
+        assert!(r.ok(), "{:?}", r.problems);
+        assert_eq!((r.expected_bytes, r.actual_bytes), (64, 64));
+
+        let cat = build_variant_catalog_json(&dir, "m", &opts).unwrap();
+        let v = LocalVariant::from_json(&json::parse(&cat).unwrap(), "m").unwrap();
+        assert_eq!(v.files.len(), 2);
+        assert!(v.sha256.iter().all(|s| s.is_some()));
+
+        let mut bad = gguf_bytes(40);
+        bad[39] ^= 1;
+        fs::write(dir.join("big-00001-of-00002.gguf"), bad).unwrap();
+        let r = verify_manifest(&dir);
+        assert!(r.problems.iter().any(|p| p.contains("SHA-256")), "{:?}", r.problems);
+        fs::write(dir.join("big-00001-of-00002.gguf"), gguf_bytes(40)).unwrap();
+
+        fs::remove_file(dir.join("big-00002-of-00002.gguf")).unwrap();
+        let e = build_manifest_json(&dir, &ManifestOpts::default()).unwrap_err();
+        assert!(e.contains("missing shard"), "{e}");
+        let r = verify_manifest(&dir);
+        assert!(r.problems.iter().any(|p| p.contains("is missing")), "{:?}", r.problems);
     }
 }

@@ -1172,9 +1172,74 @@ fn init_catalog() {
     }
 }
 
+/// Parse tuning knobs from CLI flags and env; bad values exit with status 2.
+fn knobs_or_exit(args: &[String]) -> tuner::Knobs {
+    tuner::resolve_knobs(args).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    })
+}
+
+/// Run one short, timed CPU generation and return the measured stats.
+/// Usage: `bench <model.gguf> [max_new=32] [--model=ID] [--prompt=TEXT]`.
+fn measure_gen(path: &str, args: &[String], k: &tuner::Knobs) -> Result<tuner::GenStats, String> {
+    let positional: Vec<&String> = args.iter().skip(1).filter(|a| !a.starts_with("--")).collect();
+    let max_new = positional.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(32).max(2);
+    let prompt = args.iter().find_map(|a| a.strip_prefix("--prompt=")).unwrap_or("Write one sentence about the sea.").to_string();
+    let file = std::path::Path::new(path);
+    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let model_id = args.iter().find_map(|a| a.strip_prefix("--model=")).map(str::to_string).unwrap_or_else(|| stem.clone());
+    let threads = k.threads.unwrap_or_else(compute_threads);
+    let _perf = os::perf_hold();
+    pool::init(threads);
+    // Load time covers tokenizer + weight mapping, as `generate_cli` reports it.
+    let (loaded, load_s) = tuner::timed(|| -> Result<(tokenizer::Tokenizer, model::Model), String> {
+        let tok = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(path)?)?;
+        let m = model::Model::load(file, threads)?;
+        Ok((tok, m))
+    });
+    let (tok, model) = loaded?;
+    let ids = tok.encode(&prompt);
+    if ids.is_empty() {
+        return Err("prompt encoded to zero tokens".into());
+    }
+    let mut s = model.session();
+    let t0 = std::time::Instant::now();
+    let mut logits = None;
+    for (i, &t) in ids.iter().enumerate() {
+        logits = model.forward(&mut s, t, i + 1 == ids.len());
+    }
+    let mut next = model::argmax(&logits.ok_or("prefill produced no logits")?);
+    let ttft_s = t0.elapsed().as_secs_f64();
+    let t1 = std::time::Instant::now();
+    let mut tokens = 0u64;
+    for _ in 1..max_new {
+        let Some(l) = model.forward(&mut s, next, true) else { break };
+        next = model::argmax(&l);
+        tokens += 1;
+    }
+    let decode_s = t1.elapsed().as_secs_f64();
+    Ok(tuner::GenStats {
+        model_id,
+        pack_id: stem,
+        threads,
+        load_s,
+        ttft_s,
+        tokens,
+        decode_s,
+        ram_gib: tuner::self_rss_gib().unwrap_or(0.0),
+        vram_gib: 0.0,
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     init_catalog();
+    if std::env::var("LMX_KNOB_HELP").as_deref() == Ok("1") {
+        for line in tuner::knobs_help().lines() {
+            diaglog::log("info", "tuner", line, Json::Null);
+        }
+    }
     if let Some(p) = local_models::parse_explicit_gguf_arg(&args) {
         if let Err(e) = runtime::set_explicit_gguf(p) {
             eprintln!("error: {e}");
@@ -1296,14 +1361,42 @@ fn main() {
                 }
             }
         }
+        Some("check") => {
+            let k = knobs_or_exit(&args);
+            let h = hw::probe();
+            let b = args.iter().any(|a| a == "--bench").then(|| {
+                os::disable_power_throttling();
+                hw::bench(&h, |stage, _| eprintln!("[bench] {stage}"))
+            });
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", tuner::check_report(&h, b.as_ref(), &k));
+            } else {
+                print!("{}", tuner::check_text(&h, b.as_ref(), &k));
+            }
+        }
         Some("probe") => {            let h = hw::probe();
             println!("{}", Json::obj().set("hw", h.to_json()).set("plan", tuner::recommend(&h, None)));
         }
         Some("bench") => {
+            let k = knobs_or_exit(&args);
             os::disable_power_throttling();
             let h = hw::probe();
             let b = hw::bench(&h, |stage, _| eprintln!("[bench] {stage}"));
-            println!("{}", Json::obj().set("hw", h.to_json()).set("bench", b.to_json()).set("plan", tuner::recommend(&h, Some(&b))));
+            match args.get(1).filter(|p| p.ends_with(".gguf")) {
+                Some(path) => {
+                    // Measured generation: benchmark_report compares it with the planner's prediction.
+                    let g = measure_gen(path, &args, &k).unwrap_or_else(|e| {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    });
+                    if args.iter().any(|a| a == "--json") {
+                        println!("{}", tuner::benchmark_report(&h, Some(&b), &k, &g));
+                    } else {
+                        print!("{}", tuner::benchmark_text(&h, Some(&b), &k, &g));
+                    }
+                }
+                None => println!("{}", Json::obj().set("hw", h.to_json()).set("bench", b.to_json()).set("plan", tuner::recommend_with(&h, Some(&b), &k))),
+            }
         }
         Some("simulate") => match (arg_f(1), arg_f(2), arg_f(3), arg_f(4)) {
             (Some(v), Some(r), Some(g), Some(rb)) => print!("{}", tuner::simulate(v, r, g, rb, arg_f(5).unwrap_or(12.0))),

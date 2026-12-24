@@ -571,3 +571,132 @@ export function discoverLocalVariants(modelsDir: string): LocalVariantDisk[] {
   }
   return out;
 }
+
+/** A split-shard set (`<stem>-NNNNN-of-NNNNN.gguf`) with shard indices absent from the directory or manifest. */
+export interface SplitIssue {
+  stem: string;
+  total: number;
+  missing: string[];
+}
+
+const SPLIT_NAME = /^(.+)-(\d{5})-of-(\d{5})\.gguf$/i;
+
+/** Completeness of every split set among `names`. Sets are keyed by stem and declared shard count. */
+export function splitSetIssues(names: string[]): SplitIssue[] {
+  const groups = new Map<string, { stem: string; total: number; idx: Set<number> }>();
+  for (const n of names) {
+    const m = SPLIT_NAME.exec(n);
+    if (!m) continue;
+    const stem = m[1];
+    const index = Number(m[2]);
+    const total = Number(m[3]);
+    if (total < 1 || index < 1 || index > total) continue;
+    const k = `${stem}|${total}`;
+    let g = groups.get(k);
+    if (!g) {
+      g = { stem, total, idx: new Set<number>() };
+      groups.set(k, g);
+    }
+    g.idx.add(index);
+  }
+  const out: SplitIssue[] = [];
+  for (const g of groups.values()) {
+    const missing: string[] = [];
+    for (let i = 1; i <= g.total; i++) {
+      if (!g.idx.has(i)) missing.push(`${String(i).padStart(5, '0')}-of-${String(g.total).padStart(5, '0')}`);
+    }
+    if (missing.length > 0) out.push({ stem: g.stem, total: g.total, missing });
+  }
+  return out;
+}
+
+/** Result of pointing the UI at an existing local directory. */
+export interface LocalDirReconcile {
+  dir: string;
+  /** Parent folder name (the model). */
+  model: string;
+  /** Directory name (the variant id). */
+  id: string;
+  /** `manifest` when `manifest.json` parsed; `scan` when shards were inferred from `*.gguf` on disk. */
+  source: 'manifest' | 'scan';
+  files: LocalManifestFile[];
+  /** Listed shards present on disk with the expected size. */
+  present: string[];
+  missing: string[];
+  sizeMismatch: string[];
+  /** `.gguf` files on disk that the manifest does not list. Reported only; they do not fail `ok`. */
+  extra: string[];
+  splitIssues: SplitIssue[];
+  /** True when at least one shard is listed, nothing is missing or mis-sized, and every split set is complete. */
+  ok: boolean;
+}
+
+/**
+ * Point at an existing local variant directory and reconcile its shards against `manifest.json`
+ * (or, without one, against the `.gguf` files present). Sync, no hashing. Returns null when `dir`
+ * is not a readable directory.
+ */
+export function reconcileLocalDir(dir: string): LocalDirReconcile | null {
+  const resolved = path.resolve(dir);
+  let isDir = false;
+  try {
+    isDir = fs.statSync(resolved).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) return null;
+
+  let onDisk: string[] = [];
+  try {
+    onDisk = fs
+      .readdirSync(resolved, { withFileTypes: true })
+      .filter((d) => d.isFile() && /\.gguf$/i.test(d.name))
+      .map((d) => d.name)
+      .sort();
+  } catch {
+    onDisk = [];
+  }
+
+  let manifest: LocalManifest | null = null;
+  try {
+    manifest = parseLocalManifest(fs.readFileSync(path.join(resolved, 'manifest.json'), 'utf8'));
+  } catch {
+    manifest = null;
+  }
+
+  let files: LocalManifestFile[];
+  let source: 'manifest' | 'scan';
+  if (manifest) {
+    files = manifest.files;
+    source = 'manifest';
+  } else {
+    files = onDisk.map((file) => {
+      let bytes = 0;
+      try {
+        bytes = fs.statSync(path.join(resolved, file)).size;
+      } catch {
+        bytes = 0;
+      }
+      return { file, bytes };
+    });
+    source = 'scan';
+  }
+
+  const check = verifyShards(resolved, files);
+  const listed = new Set(files.map((f) => f.file));
+  const missing = new Set(check.missing);
+  const splitIssues = splitSetIssues(files.map((f) => f.file));
+  return {
+    dir: resolved,
+    model: path.basename(path.dirname(resolved)),
+    id: path.basename(resolved),
+    source,
+    files,
+    present: files.map((f) => f.file).filter((f) => !missing.has(f)),
+    missing: check.missing,
+    sizeMismatch: check.sizeMismatch,
+    extra: onDisk.filter((f) => !listed.has(f)),
+    splitIssues,
+    ok: files.length > 0 && check.ok && splitIssues.length === 0,
+  };
+}
