@@ -213,7 +213,9 @@ fn handle(msg: Json, state: &Shared) {
 
         "diag_logs" => {
             let n = msg.num_of("n").map(|v| v as usize).unwrap_or(200).min(diaglog::CAPACITY);
-            ipc::send(&ipc::diag_logs(n).set("id", id.as_deref()));
+            let scope = msg.str_of("scope");
+            let level = msg.str_of("level");
+            ipc::send(&ipc::diag_logs(n, scope, level).set("id", id.as_deref()));
         }
 
         "probe" => {

@@ -41,9 +41,27 @@ pub fn log(level: &str, msg: impl AsRef<str>) {
     crate::diaglog::log(level, "engine", msg, Json::Null);
 }
 
-/// `diag_logs` reply: the most recent `n` engine diagnostic entries, oldest first.
-pub fn diag_logs(n: usize) -> Json {
-    Json::obj().set("type", "diag_logs").set("logs", crate::diaglog::tail(n))
+/// `diag_logs` reply. `n` is the most recent entries (oldest first) that pass the optional
+/// `scope` / `level` filters; each filter is a case-insensitive substring match (empty or
+/// absent means no filter). `fatal` is the newest `error`/`fatal` entry in the whole ring,
+/// unaffected by the filters, so the UI can surface it even when the list is filtered away.
+pub fn diag_logs(n: usize, scope: Option<&str>, level: Option<&str>) -> Json {
+    let matches = |e: &Json, key: &str, want: Option<&str>| -> bool {
+        match want.map(str::to_lowercase).filter(|w| !w.is_empty()) {
+            None => true,
+            Some(w) => e.str_of(key).map_or(false, |v| v.to_lowercase().contains(&w)),
+        }
+    };
+    let all = crate::diaglog::tail(crate::diaglog::CAPACITY);
+    let fatal = all
+        .iter()
+        .rev()
+        .find(|e| matches!(e.str_of("level"), Some("error") | Some("fatal")))
+        .cloned();
+    let filtered: Vec<Json> = all.iter().filter(|e| matches(e, "scope", scope) && matches(e, "level", level)).cloned().collect();
+    let skip = filtered.len().saturating_sub(n);
+    let logs: Vec<Json> = filtered.into_iter().skip(skip).collect();
+    Json::obj().set("type", "diag_logs").set("logs", logs).set("fatal", fatal).set("capacity", crate::diaglog::CAPACITY)
 }
 
 /// `gpu_status` reply: compute-queue activity, VRAM use, and model swap counters.

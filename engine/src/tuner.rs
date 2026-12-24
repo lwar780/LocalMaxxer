@@ -1007,3 +1007,151 @@ pub fn simulate(vram: f64, ram: f64, gpu_bw: f64, ram_bw: f64, pcie: f64) -> Str
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// A/B benchmark comparison (e.g. CUDA vs Vulkan) with a decode regression guard
+// ---------------------------------------------------------------------------
+
+/// Decode throughput drop vs the reference (as a fraction) that raises a warning.
+pub const DECODE_REGRESSION_THRESHOLD: f64 = 0.15;
+
+/// diaglog scope used for A/B comparison entries.
+pub const BENCH_AB_SCOPE: &str = "bench_ab";
+
+/// Difference between a reference and a candidate `benchmark_report` (JSON from `benchmark_report`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchDelta {
+    pub model: String,
+    pub ref_tok_s: f64,
+    pub cand_tok_s: f64,
+    /// (cand - ref) / ref * 100. None when the reference has no decode speed.
+    pub tok_s_delta_pct: Option<f64>,
+    pub ref_ttft_s: f64,
+    pub cand_ttft_s: f64,
+    /// (cand - ref) / ref * 100. Positive means the candidate's first token is slower.
+    pub ttft_delta_pct: Option<f64>,
+    /// True when the candidate decodes more than `DECODE_REGRESSION_THRESHOLD` slower than the reference.
+    pub decode_regressed: bool,
+}
+
+/// True when `cand_tok_s` is more than `DECODE_REGRESSION_THRESHOLD` below `ref_tok_s`.
+/// A reference of zero or less never counts as a regression.
+pub fn decode_regressed(ref_tok_s: f64, cand_tok_s: f64) -> bool {
+    ref_tok_s > 0.0 && cand_tok_s < ref_tok_s * (1.0 - DECODE_REGRESSION_THRESHOLD)
+}
+
+fn pct_delta(reference: f64, candidate: f64) -> Option<f64> {
+    (reference > 0.0).then(|| (candidate - reference) / reference * 100.0)
+}
+
+/// Compare two `benchmark_report` JSON values. `reference` is the baseline (for example Vulkan),
+/// `candidate` is the run under test (for example CUDA). Missing numbers read as 0.
+pub fn compare_reports(reference: &Json, candidate: &Json) -> BenchDelta {
+    let ref_tok_s = reference.num_of("tok_s").unwrap_or(0.0);
+    let cand_tok_s = candidate.num_of("tok_s").unwrap_or(0.0);
+    let ref_ttft_s = reference.num_of("ttft_s").unwrap_or(0.0);
+    let cand_ttft_s = candidate.num_of("ttft_s").unwrap_or(0.0);
+    BenchDelta {
+        model: candidate
+            .str_of("model")
+            .or_else(|| reference.str_of("model"))
+            .unwrap_or("")
+            .to_string(),
+        ref_tok_s,
+        cand_tok_s,
+        tok_s_delta_pct: pct_delta(ref_tok_s, cand_tok_s),
+        ref_ttft_s,
+        cand_ttft_s,
+        ttft_delta_pct: pct_delta(ref_ttft_s, cand_ttft_s),
+        decode_regressed: decode_regressed(ref_tok_s, cand_tok_s),
+    }
+}
+
+impl BenchDelta {
+    pub fn to_json(&self) -> Json {
+        Json::obj()
+            .set("model", self.model.as_str())
+            .set("ref_tok_s", self.ref_tok_s)
+            .set("cand_tok_s", self.cand_tok_s)
+            .set("tok_s_delta_pct", self.tok_s_delta_pct)
+            .set("ref_ttft_s", self.ref_ttft_s)
+            .set("cand_ttft_s", self.cand_ttft_s)
+            .set("ttft_delta_pct", self.ttft_delta_pct)
+            .set("decode_regressed", self.decode_regressed)
+            .set("threshold_pct", DECODE_REGRESSION_THRESHOLD * 100.0)
+    }
+}
+
+/// Log an A/B comparison to diaglog under `BENCH_AB_SCOPE`. `label` names the pair, for example
+/// "cuda vs vulkan". A decode drop beyond the threshold logs at `warn`, everything else at `info`.
+/// Returns the delta so callers can print or store it.
+pub fn log_comparison(reference: &Json, candidate: &Json, label: &str) -> BenchDelta {
+    let d = compare_reports(reference, candidate);
+    let delta = d
+        .tok_s_delta_pct
+        .map(|p| format!("{p:+.1}%"))
+        .unwrap_or_else(|| "n/a".to_string());
+    let ttft = d
+        .ttft_delta_pct
+        .map(|p| format!("{p:+.1}%"))
+        .unwrap_or_else(|| "n/a".to_string());
+    if d.decode_regressed {
+        diaglog::log(
+            "warn",
+            BENCH_AB_SCOPE,
+            format!(
+                "{label}: decode regression {delta} exceeds {:.0}% threshold ({:.2} -> {:.2} tok/s)",
+                DECODE_REGRESSION_THRESHOLD * 100.0,
+                d.ref_tok_s,
+                d.cand_tok_s
+            ),
+            d.to_json(),
+        );
+    } else {
+        diaglog::log(
+            "info",
+            BENCH_AB_SCOPE,
+            format!(
+                "{label}: decode {delta} ({:.2} -> {:.2} tok/s), TTFT {ttft}",
+                d.ref_tok_s, d.cand_tok_s
+            ),
+            d.to_json(),
+        );
+    }
+    d
+}
+
+/// Plain-text A/B summary of a comparison.
+pub fn compare_text(d: &BenchDelta) -> String {
+    let fmt = |p: Option<f64>| {
+        p.map(|v| format!("{v:+.1}%"))
+            .unwrap_or_else(|| "n/a".to_string())
+    };
+    let mut s = format!(
+        "A/B: {}\n",
+        if d.model.is_empty() {
+            "-"
+        } else {
+            d.model.as_str()
+        }
+    );
+    s.push_str(&format!(
+        "  tok/s     {:.2} -> {:.2}  ({})\n",
+        d.ref_tok_s,
+        d.cand_tok_s,
+        fmt(d.tok_s_delta_pct)
+    ));
+    s.push_str(&format!(
+        "  TTFT      {:.2}s -> {:.2}s  ({})\n",
+        d.ref_ttft_s,
+        d.cand_ttft_s,
+        fmt(d.ttft_delta_pct)
+    ));
+    if d.decode_regressed {
+        s.push_str(&format!(
+            "  WARNING   decode dropped more than {:.0}% vs reference\n",
+            DECODE_REGRESSION_THRESHOLD * 100.0
+        ));
+    }
+    s
+}

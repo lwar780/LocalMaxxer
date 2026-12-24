@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LocalMaxxer — Pascal Edition</title>
+<style>
+  :root{--ink:#1a1a2e;--paper:#fdf8ef;--accent:#c1440e;--muted:#6b6560;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);font-family:Georgia,'Times New Roman',serif;line-height:1.6}
+  .wrap{max-width:860px;margin:0 auto;padding:2.5rem 1.5rem}
+  header{border-bottom:4px double var(--ink);padding-bottom:1rem;margin-bottom:2rem}
+  h1{font-size:2.6rem;margin:0;letter-spacing:.5px}
+  .kicker{color:var(--accent);text-transform:uppercase;letter-spacing:3px;font-size:.75rem}
+  .deck{font-size:1.15rem;color:var(--muted);font-style:italic}
+  h2{border-bottom:1px solid var(--ink);padding-bottom:.25rem;margin-top:2.2rem}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem;margin:1rem 0}
+  .card{border:1px solid var(--ink);padding:.8rem 1rem;background:#fff}
+  .card b{color:var(--accent)}
+  code{background:#eee;padding:.1rem .35rem;border-radius:3px;font-size:.9em}
+  footer{margin-top:3rem;border-top:4px double var(--ink);padding-top:.8rem;color:var(--muted);font-size:.85rem}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="kicker">Field Report · Winter 2026</div>
+    <h1>LocalMaxxer on Pascal</h1>
+    <p class="deck">One 1050 Ti, four gigs of VRAM, sixteen of RAM — and a Rust engine that refuses to idle.</p>
+  </header>
+
+  <h2>The Story</h2>
+  <p>Local LLM inference on a budget GPU used to mean staring at 0% task-manager graphs while the CPU sweated. This build makes the GPU visibly busy, batches conversations like a server, and quietly tries CUDA before falling back to Vulkan — logging every decision so you can audit it.</p>
+
+  <div class="grid">
+    <div class="card"><b>Continuous batching</b><br>Step-level interleaving of concurrent chats (<code>LMX_MAX_BATCH</code>, default 2).</div>
+    <div class="card"><b>GPU visibility</b><br>Titlebar badge fed by compute-queue activity + VRAM + swap stats.</div>
+    <div class="card"><b>CUDA-first, Vulkan-safe</b><br>cuBLAS prefill GEMMs on sm_61 (CUDA 12.9); any error trips to Vulkan, logged.</div>
+    <div class="card"><b>diaglog everywhere</b><br>2000-entry ring, IPC filterable, stderr echo, exportable bundle.</div>
+    <div class="card"><b>Local catalogs</b><br>Import GGUFs without patching binaries; <code>--gguf</code>, manifests, shard verify.</div>
+    <div class="card"><b>Tuner knobs</b><br><code>low-vram</code> presets, <code>check --bench</code>, regression guard at −15%.</div>
+  </div>
+
+  <h2>Read Next</h2>
+  <p><a href="SETUP.md">SETUP.md</a> — build &amp; run on Windows.
+     <a href="BENCHMARKS.md">BENCHMARKS.md</a> — CUDA-vs-Vulkan A/B procedure.
+     <a href="WISHLIST_ROADMAP.md">WISHLIST_ROADMAP.md</a> — the full plan of record.</p>
+
+  <footer>LocalMaxxer · engine in Rust + ash (Vulkan) · cudarc behind a feature flag · no cloud, no telemetry.</footer>
+</div>
+</body>
+</html>

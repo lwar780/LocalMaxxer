@@ -26,8 +26,17 @@ pub struct Engine {
 }
 
 fn read_usage(path: &Path, n_layer: usize, n_expert: usize) -> Option<Vec<f32>> {
-    let b = std::fs::read(path).ok()?;
-    if b.len() != 8 + n_layer * n_expert * 4 || u32::from_le_bytes(b[0..4].try_into().ok()?) as usize != n_layer || u32::from_le_bytes(b[4..8].try_into().ok()?) as usize != n_expert {
+    let b = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            diaglog::log("warn", "models", format!("expert usage {} unreadable: {e}; expert cache starts cold", path.display()), Json::Null);
+            return None;
+        }
+    };
+    let header_ok = b.len() >= 8 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize == n_layer && u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize == n_expert;
+    if !header_ok || b.len() != 8 + n_layer * n_expert * 4 {
+        diaglog::log("warn", "models", format!("expert usage {} ignored: header or size does not match {n_layer} layers x {n_expert} experts", path.display()), Json::Null);
         return None;
     }
     let v: Vec<f32> = b[8..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -376,11 +385,20 @@ pub fn find_variant(id: &str, prefer: Option<&str>) -> Option<PathBuf> {
         dirs.extend(vs.iter().map(|v| root.join(v.dir)));
     }
     dirs.push(root.clone());
-    if let Ok(rd) = std::fs::read_dir(&root) {
-        dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+    match std::fs::read_dir(&root) {
+        Ok(rd) => dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir())),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => diaglog::log("warn", "models", format!("cannot list {}: {e}", root.display()), Json::Null),
+        Err(_) => {}
     }
     for d in dirs {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let rd = match std::fs::read_dir(&d) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                diaglog::log("warn", "models", format!("cannot list {}: {e}", d.display()), Json::Null);
+                continue;
+            }
+            Err(_) => continue,
+        };
         let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).map(is_weights).unwrap_or(false)).collect();
         files.sort();
         for f in files {
@@ -388,10 +406,14 @@ pub fn find_variant(id: &str, prefer: Option<&str>) -> Option<PathBuf> {
             if name.contains("-of-") && !name.contains("-00001-of-") {
                 continue;
             }
-            if let Ok(m) = gguf::Model::open(&f) {
-                if m.missing.is_empty() && m.shards.iter().all(|s| s.complete) {
-                    return Some(f);
+            match gguf::Model::open(&f) {
+                Ok(m) => {
+                    if m.missing.is_empty() && m.shards.iter().all(|s| s.complete) {
+                        return Some(f);
+                    }
+                    diaglog::log("warn", "models", format!("skipping {}: incomplete (missing shards or tensors)", f.display()), Json::Null);
                 }
+                Err(e) => diaglog::log("warn", "models", format!("skipping {}: cannot open GGUF: {e}", f.display()), Json::Null),
             }
         }
     }
@@ -411,9 +433,19 @@ static EXPLICIT_GGUF: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// Pin the engine to one GGUF given by `--gguf` / `--model-path`. The header is checked first.
 /// Once set, `resolve` and `load` use this file and skip the catalog lookup.
 pub fn set_explicit_gguf(path: PathBuf) -> Result<(), String> {
-    let ver = crate::local_models::check_gguf_header(&path).map_err(|e| format!("--gguf {}: {e}", path.display()))?;
-    diaglog::log("info", "models", format!("using explicit GGUF {} (version {ver}); catalog lookup skipped", path.display()), crate::json::Json::Null);
-    EXPLICIT_GGUF.set(path).map_err(|_| "explicit GGUF already set".to_string())
+    let ver = match crate::local_models::check_gguf_header(&path) {
+        Ok(v) => v,
+        Err(e) => {
+            diaglog::log("error", "models", format!("explicit GGUF {} rejected: {e}", path.display()), Json::Null);
+            return Err(format!("--gguf {}: {e}", path.display()));
+        }
+    };
+    diaglog::log("info", "models", format!("using explicit GGUF {} (version {ver}); catalog lookup skipped", path.display()), Json::Null);
+    EXPLICIT_GGUF.set(path.clone()).map_err(|_| {
+        let msg = format!("explicit GGUF already set; ignoring {}", path.display());
+        diaglog::log("error", "models", msg.as_str(), Json::Null);
+        msg
+    })
 }
 
 /// Choose the GGUF to load for `id`: the explicit file if one was set, else the best downloaded
@@ -471,17 +503,56 @@ pub fn log_startup() {
     let root = models_dir();
     let n = crate::local_models::discover_local(&root).len();
     let msg = format!("models dir {} has {n} local variant(s); catalog has {} model(s)", root.display(), crate::catalog::models().len());
-    diaglog::log("info", "models", msg.as_str(), crate::json::Json::Null);
+    diaglog::log("info", "models", msg.as_str(), Json::Null);
+    let explicit = EXPLICIT_GGUF.get().map(|p| p.display().to_string());
+    let cuda_raw = std::env::var("LMX_CUDA").ok();
+    let (cuda_policy, cuda_note) = match CudaFirst::parse(cuda_raw.as_deref()) {
+        Ok(p) => (p.as_str(), "ok"),
+        Err(_) => ("auto", "invalid LMX_CUDA, auto used"),
+    };
+    let batch_raw = std::env::var("LMX_MAX_BATCH").ok();
+    let summary = format!(
+        "startup: gguf={} cuda_policy={cuda_policy} ({cuda_note}) cuda_compiled={} batch={} (LMX_MAX_BATCH={}) catalog_entries={}",
+        explicit.as_deref().unwrap_or("none (catalog lookup)"),
+        cfg!(feature = "cuda"),
+        max_batch(),
+        batch_raw.as_deref().unwrap_or("unset"),
+        crate::catalog::models().len(),
+    );
+    diaglog::log(
+        "info",
+        "models",
+        summary.as_str(),
+        Json::obj()
+            .set("explicit_gguf", explicit.clone().unwrap_or_default())
+            .set("cuda_policy", cuda_policy)
+            .set("cuda_note", cuda_note)
+            .set("cuda_compiled", cfg!(feature = "cuda"))
+            .set("max_batch", max_batch().to_string())
+            .set("models_dir", root.display().to_string()),
+    );
+}
+
+/// Logs a failed load stage with the file it failed on, and returns the message for the caller.
+fn load_fail(path: &Path, stage: &str, e: &str) -> String {
+    let msg = format!("{stage} failed for {}: {e}", path.display());
+    diaglog::log("error", "models", msg.as_str(), Json::Null);
+    msg
 }
 
 pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turbo: bool) -> Result<(Engine, Option<String>), String> {
     let tdir = if turbo { drafter_dir(id) } else { None };
+    if turbo && tdir.is_none() {
+        let checked = models_dir().join(id).join("turbo");
+        diaglog::log("info", "models", format!("turbo requested but no drafter at {} (needs model.safetensors and config.json); loading without it", checked.display()), Json::Null);
+    }
     let mut active = false;
     let (path, used) = resolve(id, prefer)?;
     ipc::log("info", format!("loading {}", path.display()));
     let usage_path = path.parent().map(|p| p.join("expert-usage.bin")).unwrap_or_else(|| PathBuf::from("expert-usage.bin"));
-    let tok = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(&path)?)?;
-    let model = Arc::new(model::Model::load(Path::new(&path), threads)?);
+    let gf = gguf::Gguf::open(&path).map_err(|e| load_fail(&path, "GGUF header read", &e))?;
+    let tok = tokenizer::Tokenizer::from_gguf(&gf).map_err(|e| load_fail(&path, "tokenizer build", &e))?;
+    let model = Arc::new(model::Model::load(Path::new(&path), threads).map_err(|e| load_fail(&path, "weight load", &e))?);
     let gpu = if std::env::var("LMX_CPU").is_ok() {
         None
     } else {

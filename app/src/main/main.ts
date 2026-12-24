@@ -417,10 +417,31 @@ function speak(voice: string, lines: string[], files: string[]): Promise<Record<
   });
 }
 
+/** Fetches the engine's diaglog ring (`diag_logs`). Never throws: failures come back in `error` so the export still gets written. */
+async function fetchEngineDiag(filter: { n?: number; scope?: string; level?: string } = {}): Promise<{ logs: unknown[]; fatal: unknown | null; error: string | null }> {
+  if (!engine || !engineStatus.running) return { logs: [], fatal: null, error: 'The engine is not running.' };
+  try {
+    const id = `diag-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const r = await engineRequest({ type: 'diag_logs', id, n: 2000, ...filter }, ['diag_logs'], 3000);
+    return { logs: Array.isArray(r.logs) ? r.logs : [], fatal: r.fatal ?? null, error: null };
+  } catch (err) {
+    return { logs: [], fatal: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /** Writes the diagnostics bundle to a user-chosen JSON file. Replies with diag_exported or diag_export_error. */
 async function exportDiagnostics(): Promise<void> {
   try {
-    const extra: Record<string, unknown> = { appVersion: app.getVersion(), engineRunning: engineStatus.running, engineError: engineStatus.error, maxSpeed: !!settings.maxSpeed };
+    const engineDiag = await fetchEngineDiag();
+    const extra: Record<string, unknown> = {
+      appVersion: app.getVersion(),
+      engineRunning: engineStatus.running,
+      engineError: engineStatus.error,
+      maxSpeed: !!settings.maxSpeed,
+      engineDiaglog: engineDiag.logs,
+      engineDiaglogError: engineDiag.error,
+      lastFatal: engineDiag.fatal,
+    };
     const bundle = engine ? engine.buildDiagnosticBundle(extra) : buildBundle({ lastHello: null, lastError: null, logs: [] }, extra);
     const opts = { title: 'Export diagnostics', defaultPath: path.join(app.getPath('downloads'), `localmaxxer-diagnostics-${new Date().toISOString().replace(/[:.]/g, '-')}.json`), filters: [{ name: 'JSON', extensions: ['json'] }] };
     const r = win && !win.isDestroyed() ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
@@ -481,6 +502,7 @@ function startEngine(): void {
   engine.on('log', (line: string) => {
     console.log(`[engine] ${line}`);
     pcOverlay.engineLog(line);
+    toUI({ type: 'diag_line', line });
     try {
       if (fsSync.statSync(logFile).size < 4_000_000) fsSync.appendFileSync(logFile, `[${new Date().toISOString()}] ${line}\n`);
     } catch {
@@ -488,6 +510,7 @@ function startEngine(): void {
   });
   engine.on('status', (s: { running: boolean; error: string | null }) => {
     engineStatus = s;
+    if (s.error) toUI({ type: 'diag_fatal', message: s.error });
     if (!s.running && pcOverlay.running()) pcOverlay.close();
     toUI({ type: 'engine_status', ...s });
   });
@@ -607,7 +630,9 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!msg || typeof msg !== 'object') return false;
       const type = (msg as { type?: unknown }).type;
       if (type === 'diag_state') {
-        toUI({ type: 'diag_state', lastHello: engine?.getLastHello() ?? null, lastError: engine?.getLastError() ?? null });
+        const lastHello = engine?.getLastHello() ?? null;
+        const lastError = engine?.getLastError() ?? null;
+        void fetchEngineDiag({ n: 1 }).then((d) => toUI({ type: 'diag_state', lastHello, lastError, lastFatal: d.fatal, diagError: d.error }));
         return true;
       }
       if (type === 'diag_export') {

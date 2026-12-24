@@ -889,8 +889,34 @@ static CUDA_GEMM_PLAN: std::sync::LazyLock<crate::runtime::PrefillPlan> =
     std::sync::LazyLock::new(|| crate::runtime::plan_prefill(crate::runtime::CudaFirst::from_env(), true));
 static CUDA_GEMM_TRIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CUDA_GEMM_SKIPS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-// Host copies of Wᵀ (cols x rows, row-major), keyed by the weight's device address. Filled once per weight.
-static CUDA_GEMM_WT: std::sync::Mutex<Option<HashMap<u64, Vec<f32>>>> = std::sync::Mutex::new(None);
+// Device-resident Wᵀ (cols x rows), keyed by the weight's Vulkan device address. Uploaded once per
+// weight; the host transpose buffer is dropped right after upload. Cleared with the process only.
+static CUDA_GEMM_WT: std::sync::Mutex<Option<HashMap<u64, crate::cuda::DeviceWeight>>> = std::sync::Mutex::new(None);
+// Last engine that ran a dense GEMM: 0 = none yet, 1 = Vulkan, 2 = CUDA. Used to log route switches.
+static CUDA_GEMM_ROUTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Records which engine ran a GEMM and logs a diaglog line when that changes. A CUDA->Vulkan or
+/// Vulkan->CUDA switch is where the queue is drained (see `cuda_dense_mm`).
+fn note_gemm_route(cuda: bool, w: &GpuWeight, n: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now: u8 = if cuda { 2 } else { 1 };
+    let prev = CUDA_GEMM_ROUTE.swap(now, Relaxed);
+    if prev != now {
+        let name = |r: u8| match r { 1 => "vulkan", 2 => "cuda", _ => "none" };
+        crate::diaglog::log(
+            "info",
+            CUDA_GEMM_SCOPE,
+            format!("route switch {} -> {}", name(prev), name(now)),
+            crate::json::Json::obj().set("kind", w.kind).set("rows", w.rows).set("cols", w.cols).set("n", n),
+        );
+    }
+}
+
+/// Called when a prefill finishes. Work is already synchronous at this point (every CUDA GEMM
+/// ends in a fenced submit), so this only resets route tracking so the next prefill logs fresh.
+pub fn cuda_gemm_prefill_end() {
+    CUDA_GEMM_ROUTE.store(0, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn cuda_gemm_skip(reason: &'static str, w: &GpuWeight, n: usize) {
     let mut seen = CUDA_GEMM_SKIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -911,14 +937,16 @@ fn device_region(g: &Gpu, addr: u64, len: u64) -> Option<(vk::Buffer, u64)> {
     g.owned.iter().find(|b| addr >= b.addr && addr - b.addr + len <= b.size).map(|b| (b.buf, addr - b.addr))
 }
 
-/// Dense f32 `Y = X · Wᵀ` through `cuda::prefill_gemm`. Synchronises the Vulkan queue, reads X
-/// and the cached Wᵀ back, and writes Y to its device buffer. `g` is left ready to record.
+/// Dense f32 `Y = X · Wᵀ` through `cuda::prefill_gemm_wt`. Wᵀ lives on the device and is uploaded
+/// once per weight. Drain points per call: X readback (one fenced submit inside `download_f32`)
+/// and Y writeback (one fenced submit per staging chunk inside `upload`). The old explicit
+/// `submit_wait` before each readback was redundant with `begin()` and is gone.
 fn cuda_dense_mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize) -> Result<(), String> {
     let (rows, cols) = (w.rows, w.cols);
     let mut guard = CUDA_GEMM_WT.lock().unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(HashMap::new);
-    if !cache.contains_key(&w.qs) {
-        g.submit_wait()?;
+    let stale = cache.get(&w.qs).map_or(true, |dw| dw.dims() != (rows, cols));
+    if stale {
         let (wb, woff) = device_region(g, w.qs, (rows * cols * 4) as u64).ok_or("weight outside device memory")?;
         let wr = g.download_f32(wb, woff, rows * cols)?;
         let mut wt = vec![0f32; rows * cols];
@@ -927,14 +955,14 @@ fn cuda_dense_mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize) -> Result
                 wt[c * rows + r] = wr[r * cols + c];
             }
         }
-        cache.insert(w.qs, wt);
+        let dw = crate::cuda::upload_weight_t(rows, cols, &wt).map_err(|e| e.to_string())?;
+        cache.insert(w.qs, dw);
     }
-    let wt = &cache[&w.qs];
-    g.submit_wait()?;
+    let dw = &cache[&w.qs];
     let (xb, xoff) = device_region(g, x, (n * cols * 4) as u64).ok_or("activation outside device memory")?;
     let xh = g.download_f32(xb, xoff, n * cols)?;
     let mut yh = vec![0f32; n * rows];
-    crate::cuda::prefill_gemm(n, rows, cols, 1.0, &xh, wt, 0.0, &mut yh).map_err(|e| e.to_string())?;
+    crate::cuda::prefill_gemm_wt(n, 1.0, &xh, dw, 0.0, &mut yh).map_err(|e| e.to_string())?;
     let (yb, yoff) = device_region(g, y, (n * rows * 4) as u64).ok_or("output outside device memory")?;
     let bytes: Vec<u8> = yh.iter().flat_map(|v| v.to_le_bytes()).collect();
     g.upload(yb, yoff, &bytes)
@@ -974,7 +1002,11 @@ fn try_cuda_dense_mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_str
 }
 
 pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) {
-    if try_cuda_dense_mm(g, w, x, y, n, x_stride) {
+    let cuda = try_cuda_dense_mm(g, w, x, y, n, x_stride);
+    if n >= 2 {
+        note_gemm_route(cuda, w, n);
+    }
+    if cuda {
         return;
     }
     if w.kind == "mv_q40" {

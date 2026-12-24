@@ -132,6 +132,68 @@ pub fn prefill_gemm(
     }
 }
 
+/// Dense f32 weight resident on the CUDA device, stored transposed (`cols x rows`, row-major)
+/// so it is the `B` operand of `Y = X · Wᵀ`. Created once per weight and reused by every GEMM.
+#[cfg(feature = "cuda")]
+pub struct DeviceWeight {
+    rows: usize,
+    cols: usize,
+    buf: cudarc::driver::safe::CudaSlice<f32>,
+}
+
+/// Stub: cannot be constructed, because [`PrefillGemm::upload_weight_t`] always fails.
+#[cfg(not(feature = "cuda"))]
+pub struct DeviceWeight {
+    _private: (),
+}
+
+impl DeviceWeight {
+    /// Output rows (`W` rows, i.e. GEMM `n`) and input columns (GEMM `k`).
+    #[cfg(feature = "cuda")]
+    pub fn dims(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    /// Stub: never called with a real weight.
+    #[cfg(not(feature = "cuda"))]
+    pub fn dims(&self) -> (usize, usize) {
+        (0, 0)
+    }
+}
+
+/// Uploads a transposed dense weight (`cols x rows`, row-major) to device 0 via the shared handle.
+pub fn upload_weight_t(rows: usize, cols: usize, wt: &[f32]) -> CudaResult<DeviceWeight> {
+    #[cfg(feature = "cuda")]
+    {
+        shared()?
+            .lock()
+            .map_err(|_| CudaError::Driver("cuBLAS handle mutex poisoned".to_string()))?
+            .upload_weight_t(rows, cols, wt)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (rows, cols, wt);
+        Err(CudaError::Unavailable(NO_GPU.to_string()))
+    }
+}
+
+/// `C = alpha * A * Wᵀ + beta * C` with a device-resident `Wᵀ`. See [`PrefillGemm::sgemm_wt`].
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_gemm_wt(m: usize, alpha: f32, a: &[f32], w: &DeviceWeight, beta: f32, c: &mut [f32]) -> CudaResult<()> {
+    #[cfg(feature = "cuda")]
+    {
+        let gemm = shared()?
+            .lock()
+            .map_err(|_| CudaError::Driver("cuBLAS handle mutex poisoned".to_string()))?;
+        gemm.sgemm_wt(m, alpha, a, w, beta, c)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (m, alpha, a, w, beta, c);
+        Err(CudaError::Unavailable(NO_GPU.to_string()))
+    }
+}
+
 /// A CUDA device with its own stream and cuBLAS handle. Use one per device; the
 /// free [`prefill_gemm`] function manages a shared instance for device 0.
 #[cfg(feature = "cuda")]
@@ -229,6 +291,62 @@ impl PrefillGemm {
         c.copy_from_slice(&out);
         Ok(())
     }
+
+    /// Copies a transposed dense weight (`cols x rows`, row-major, i.e. Wᵀ) to device memory.
+    /// The host slice is not kept; the caller may drop it once this returns.
+    pub fn upload_weight_t(&self, rows: usize, cols: usize, wt: &[f32]) -> CudaResult<DeviceWeight> {
+        if rows == 0 || cols == 0 || wt.len() != rows * cols {
+            return Err(CudaError::InvalidArgument(format!(
+                "weight {rows}x{cols} does not match {} elements",
+                wt.len()
+            )));
+        }
+        let buf = self.stream.clone_htod(wt).map_err(drv)?;
+        Ok(DeviceWeight { rows, cols, buf })
+    }
+
+    /// Row-major `C = alpha * A * Wᵀ + beta * C` where Wᵀ (`cols x rows`) is already on the
+    /// device. `A: m x cols`, `C: m x rows`. Only A and C cross the bus on each call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sgemm_wt(
+        &self,
+        m: usize,
+        alpha: f32,
+        a: &[f32],
+        w: &DeviceWeight,
+        beta: f32,
+        c: &mut [f32],
+    ) -> CudaResult<()> {
+        let (n, k) = (w.rows, w.cols);
+        check_dims(m, n, k, a.len(), k * n, c.len())?;
+        let s = &self.stream;
+        let a_dev = s.clone_htod(a).map_err(drv)?;
+        let mut c_dev = if beta == 0.0 {
+            s.alloc_zeros::<f32>(m * n).map_err(drv)?
+        } else {
+            s.clone_htod(&*c).map_err(drv)?
+        };
+        // Same row-major to column-major mapping as `sgemm`: B operand first, m and n swapped.
+        let cfg = GemmConfig::<f32> {
+            transa: cublasOperation_t::CUBLAS_OP_N,
+            transb: cublasOperation_t::CUBLAS_OP_N,
+            m: n as i32,
+            n: m as i32,
+            k: k as i32,
+            alpha,
+            lda: n as i32,
+            ldb: k as i32,
+            beta,
+            ldc: n as i32,
+        };
+        // SAFETY: w.buf was allocated on `self.stream` by `upload_weight_t` on this same
+        // handle (`shared()` is the only constructor path used), and a_dev/c_dev live on it too.
+        let gemm = unsafe { self.blas.gemm(cfg, &w.buf, &a_dev, &mut c_dev) };
+        gemm.map_err(drv)?;
+        let out = s.clone_dtoh(&c_dev).map_err(drv)?;
+        c.copy_from_slice(&out);
+        Ok(())
+    }
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -254,6 +372,17 @@ impl PrefillGemm {
         c: &mut [f32],
     ) -> CudaResult<()> {
         check_dims(m, n, k, a.len(), b.len(), c.len())?;
+        Err(CudaError::Unavailable(NO_GPU.to_string()))
+    }
+
+    /// Stub: always fails, so no [`DeviceWeight`] is ever created without the feature.
+    pub fn upload_weight_t(&self, _rows: usize, _cols: usize, _wt: &[f32]) -> CudaResult<DeviceWeight> {
+        Err(CudaError::Unavailable(NO_GPU.to_string()))
+    }
+
+    /// Stub: always fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sgemm_wt(&self, _m: usize, _alpha: f32, _a: &[f32], _w: &DeviceWeight, _beta: f32, _c: &mut [f32]) -> CudaResult<()> {
         Err(CudaError::Unavailable(NO_GPU.to_string()))
     }
 }
