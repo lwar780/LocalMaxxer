@@ -1,3 +1,4 @@
+import { buildBundle } from './diagnostics';
 import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, nativeImage, powerSaveBlocker, protocol, session, shell, systemPreferences } from 'electron';
 import { readAttachment } from './attach.js';
 import { UpdateInfo, checkUpdate, installUpdate } from './update.js';
@@ -50,7 +51,7 @@ const MIME: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
-const ALLOWED = new Set(['hello', 'probe', 'bench', 'recommend', 'generate', 'cancel', 'load', 'unload', 'memory', 'gpu_status', 'config', 'tool_decision', 'tool_answer', 'task_stop', 'task_output', 'prime', 'transcribe', 'image', 'image_stop', 'image_status', 'image_load']);
+const ALLOWED = new Set(['hello', 'probe', 'bench', 'recommend', 'generate', 'cancel', 'load', 'unload', 'memory', 'gpu_status', 'config', 'tool_decision', 'tool_answer', 'task_stop', 'task_output', 'prime', 'transcribe', 'image', 'image_stop', 'image_status', 'image_load', 'diag_logs']);
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'lmx', privileges: { standard: true, secure: true, supportFetchAPI: true, codeCache: true, stream: true } },
@@ -416,6 +417,21 @@ function speak(voice: string, lines: string[], files: string[]): Promise<Record<
   });
 }
 
+/** Writes the diagnostics bundle to a user-chosen JSON file. Replies with diag_exported or diag_export_error. */
+async function exportDiagnostics(): Promise<void> {
+  try {
+    const extra: Record<string, unknown> = { appVersion: app.getVersion(), engineRunning: engineStatus.running, engineError: engineStatus.error, maxSpeed: !!settings.maxSpeed };
+    const bundle = engine ? engine.buildDiagnosticBundle(extra) : buildBundle({ lastHello: null, lastError: null, logs: [] }, extra);
+    const opts = { title: 'Export diagnostics', defaultPath: path.join(app.getPath('downloads'), `localmaxxer-diagnostics-${new Date().toISOString().replace(/[:.]/g, '-')}.json`), filters: [{ name: 'JSON', extensions: ['json'] }] };
+    const r = win && !win.isDestroyed() ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
+    if (r.canceled || !r.filePath) return toUI({ type: 'diag_exported', canceled: true });
+    await fsSync.promises.writeFile(r.filePath, JSON.stringify(bundle, null, 2), { mode: 0o600 });
+    toUI({ type: 'diag_exported', path: r.filePath });
+  } catch (err) {
+    toUI({ type: 'diag_export_error', message: err instanceof Error ? err.message : String(err) });
+  }
+}
+
 function startEngine(): void {
   engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), ...(settings.maxSpeed ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
   engine.on('message', (m) => {
@@ -590,6 +606,14 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return false;
       if (!msg || typeof msg !== 'object') return false;
       const type = (msg as { type?: unknown }).type;
+      if (type === 'diag_state') {
+        toUI({ type: 'diag_state', lastHello: engine?.getLastHello() ?? null, lastError: engine?.getLastError() ?? null });
+        return true;
+      }
+      if (type === 'diag_export') {
+        void exportDiagnostics();
+        return true;
+      }
       if (typeof type !== 'string' || !ALLOWED.has(type)) return false;
       if (type === 'image') {
         const im = msg as Record<string, unknown>;

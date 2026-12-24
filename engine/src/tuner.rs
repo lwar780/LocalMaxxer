@@ -1,8 +1,221 @@
+// Planner / tuner. Maps hardware + benchmark numbers onto model packs and
+// predicts speeds. Also owns the tuning knobs (presets, threads, GPU offload)
+// and the `check` / `benchmark` report builders.
+//
+// Pure functions only, except diaglog logging. The wiring into main.rs (CLI
+// subcommands `check` and `bench`) lands in a follow-up wave; the public API
+// is listed in the knobs/report sections below.
+#![allow(dead_code)]
+
 use crate::catalog::{self, ModelSpec, Pack};
+use crate::diaglog;
 use crate::hw::{BenchReport, HwReport};
 use crate::json::Json;
+use std::time::Instant;
 
 const GIB: f64 = 1073741824.0;
+
+// ---------------------------------------------------------------------------
+// Tuning knobs
+// ---------------------------------------------------------------------------
+
+/// Presets, in the order they are listed in help output.
+pub const PRESETS: &[&str] = &["balanced", "max-speed", "low-vram"];
+
+/// (environment variable, knob key). CLI flags use the same key: `--threads=4`.
+pub const ENV_KNOBS: &[(&str, &str)] = &[
+    ("LM_TUNE_PRESET", "preset"),
+    ("LM_MAX_SPEED", "max-speed"),
+    ("LM_THREADS", "threads"),
+    ("LM_VRAM_RESERVE_GIB", "vram-reserve-gib"),
+    ("LM_GPU_EXPERT_CAP", "gpu-expert-cap"),
+];
+
+/// Effective tuning configuration. Build with `resolve_knobs` (env + CLI) or
+/// `env_knobs` (env only).
+#[derive(Clone, Debug)]
+pub struct Knobs {
+    /// "balanced" | "max-speed" | "low-vram".
+    pub preset: &'static str,
+    /// Pick the fastest fitting plan instead of the highest-quality one.
+    pub max_speed: bool,
+    /// CPU threads for RAM streaming. None = use the benchmarked thread count.
+    pub threads: Option<usize>,
+    /// GiB of VRAM held back for the desktop/compositor, on top of the runtime reserve.
+    pub vram_reserve_gib: f64,
+    /// Fraction (0.05..=1.0) of experts allowed to live in VRAM. 1.0 = no cap.
+    pub gpu_expert_cap: f64,
+    /// Where each active setting came from, for diagnostics.
+    pub sources: Vec<String>,
+}
+
+fn preset_knobs(name: &'static str) -> Knobs {
+    let (preset, max_speed, threads, reserve, cap) = match name {
+        "max-speed" => ("max-speed", true, None, 0.0, 1.0),
+        // Low-VRAM: hold back 1 GiB for the desktop, keep at most half the
+        // experts in VRAM (rest stream from RAM), and use 4 RAM threads so the
+        // CPU side does not starve the GPU driver.
+        "low-vram" => ("low-vram", false, Some(4), 1.0, 0.5),
+        _ => ("balanced", false, None, 0.0, 1.0),
+    };
+    Knobs {
+        preset,
+        max_speed,
+        threads,
+        vram_reserve_gib: reserve,
+        gpu_expert_cap: cap,
+        sources: Vec::new(),
+    }
+}
+
+impl Default for Knobs {
+    fn default() -> Self {
+        preset_knobs("balanced")
+    }
+}
+
+impl Knobs {
+    /// True when no knob deviates from the balanced defaults.
+    pub fn is_default(&self) -> bool {
+        self.preset == "balanced" && !self.max_speed && self.threads.is_none() && self.vram_reserve_gib == 0.0 && self.gpu_expert_cap == 1.0
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::obj()
+            .set("preset", self.preset)
+            .set("max_speed", self.max_speed)
+            .set("threads", self.threads.map(|t| t as f64))
+            .set("vram_reserve_gb", self.vram_reserve_gib)
+            .set("gpu_expert_cap", self.gpu_expert_cap)
+            .set("default", self.is_default())
+            .set("sources", self.sources.iter().map(|s| Json::from(s.as_str())).collect::<Vec<Json>>())
+    }
+}
+
+fn parse_bool(s: &str) -> Result<bool, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(true),
+        "0" | "false" | "off" | "no" => Ok(false),
+        _ => Err(format!("expected 0/1, got {s:?}")),
+    }
+}
+
+fn parse_f64(s: &str, lo: f64, hi: f64) -> Result<f64, String> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|x| x.is_finite() && *x >= lo && *x <= hi)
+        .ok_or_else(|| format!("expected a number in [{lo}, {hi}], got {s:?}"))
+}
+
+/// Resolve knobs from the environment, then CLI args (`--key[=value]`).
+/// Precedence: preset (last wins) sets the base; each explicit override then
+/// replaces that field. CLI beats env. Unknown args are ignored so the caller
+/// can pass its whole argv.
+pub fn resolve_knobs(args: &[String]) -> Result<Knobs, String> {
+    let mut items: Vec<(String, String, String)> = Vec::new();
+    for (env, key) in ENV_KNOBS {
+        if let Ok(v) = std::env::var(env) {
+            let v = v.trim();
+            if !v.is_empty() {
+                items.push((key.to_string(), v.to_string(), format!("env {env}")));
+            }
+        }
+    }
+    for a in args {
+        let Some(rest) = a.strip_prefix("--") else { continue };
+        let (key, value) = match rest.split_once('=') {
+            Some((k, v)) => (k, v.to_string()),
+            None => (rest, "1".to_string()),
+        };
+        if ENV_KNOBS.iter().any(|(_, k)| *k == key) {
+            items.push((key.to_string(), value, format!("cli --{key}")));
+        }
+    }
+
+    let preset_name = items
+        .iter()
+        .rev()
+        .find(|(k, _, _)| k == "preset")
+        .map(|(_, v, _)| v.clone())
+        .unwrap_or_else(|| "balanced".to_string());
+    let preset: &'static str = PRESETS
+        .iter()
+        .copied()
+        .find(|p| *p == preset_name)
+        .ok_or_else(|| format!("unknown preset {preset_name:?}; expected one of {}", PRESETS.join(", ")))?;
+
+    let mut k = preset_knobs(preset);
+    k.sources.push(format!("preset {preset}"));
+    for (key, value, src) in &items {
+        match key.as_str() {
+            "preset" => continue,
+            "max-speed" => k.max_speed = parse_bool(value).map_err(|e| format!("{src}: {e}"))?,
+            "threads" => {
+                let n: usize = value
+                    .parse()
+                    .ok()
+                    .filter(|n: &usize| *n >= 1)
+                    .ok_or_else(|| format!("{src}: threads must be a whole number >= 1, got {value:?}"))?;
+                k.threads = Some(n);
+            }
+            "vram-reserve-gib" => k.vram_reserve_gib = parse_f64(value, 0.0, 16.0).map_err(|e| format!("{src}: {e}"))?,
+            "gpu-expert-cap" => k.gpu_expert_cap = parse_f64(value, 0.05, 1.0).map_err(|e| format!("{src}: {e}"))?,
+            _ => {}
+        }
+        k.sources.push(format!("{src}={value}"));
+    }
+    Ok(k)
+}
+
+/// Knobs from the environment only. Bad values are logged and ignored.
+pub fn env_knobs() -> Knobs {
+    match resolve_knobs(&[]) {
+        Ok(k) => k,
+        Err(e) => {
+            diaglog::log("warn", "tuner", format!("ignoring tuning env: {e}"), Json::obj());
+            Knobs::default()
+        }
+    }
+}
+
+/// Log the active knobs to diaglog. No-op when everything is default.
+pub fn log_knobs(k: &Knobs, scope: &str) {
+    if k.is_default() {
+        return;
+    }
+    diaglog::log(
+        "info",
+        scope,
+        format!(
+            "tuning knobs: preset={} max_speed={} threads={} vram_reserve={:.2}GiB gpu_expert_cap={:.2}",
+            k.preset,
+            k.max_speed,
+            k.threads.map(|t| t.to_string()).unwrap_or_else(|| "auto".into()),
+            k.vram_reserve_gib,
+            k.gpu_expert_cap
+        ),
+        k.to_json(),
+    );
+}
+
+/// Human-readable help for the knobs. Suitable for `--help` output.
+pub fn knobs_help() -> String {
+    let mut s = String::from("Tuning knobs (CLI flag or env var; CLI wins):\n");
+    s.push_str("  --preset=NAME       LM_TUNE_PRESET   balanced (default) | max-speed | low-vram\n");
+    s.push_str("  --max-speed[=0|1]   LM_MAX_SPEED     pick the fastest fitting plan instead of the best quality\n");
+    s.push_str("  --threads=N         LM_THREADS       RAM streaming threads (default: benchmarked count)\n");
+    s.push_str("  --vram-reserve-gib=X LM_VRAM_RESERVE_GIB  hold back X GiB of VRAM (0..16)\n");
+    s.push_str("  --gpu-expert-cap=F  LM_GPU_EXPERT_CAP  max fraction of experts in VRAM (0.05..1.0)\n");
+    s.push_str("Presets:\n");
+    s.push_str("  balanced   defaults\n");
+    s.push_str("  max-speed  fastest fitting plan\n");
+    s.push_str("  low-vram   reserve 1 GiB VRAM, cap experts in VRAM at 50%, 4 threads\n");
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Budget
+// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct Budget {
@@ -14,6 +227,11 @@ pub struct Budget {
     pub ram_bw_gbs: f64,
     pub pcie_gbs: f64,
     pub measured: bool,
+    /// RAM streaming threads in effect (0 = unknown / not benchmarked).
+    pub threads: usize,
+    pub max_speed: bool,
+    pub gpu_expert_cap: f64,
+    pub vram_reserve_gib: f64,
 }
 
 const VRAM_RUNTIME_GIB: f64 = 0.75;
@@ -29,8 +247,15 @@ const MAX_DISK_SHARE: f64 = 0.06;
 
 impl Budget {
     pub fn from(hw: &HwReport, bench: Option<&BenchReport>) -> Budget {
+        Budget::with_knobs(hw, bench, &Knobs::default())
+    }
+
+    /// Budget with tuning knobs applied: VRAM reserve, expert residency cap,
+    /// max-speed flag and RAM thread count (scales RAM bandwidth).
+    pub fn with_knobs(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs) -> Budget {
         let gpu = hw.primary_gpu().filter(|g| g.discrete);
-        let usable_vram_gib = gpu.map(|g| g.usable_vram_bytes() as f64 / GIB).unwrap_or(0.0);
+        let usable_raw_gib = gpu.map(|g| g.usable_vram_bytes() as f64 / GIB).unwrap_or(0.0);
+        let usable_vram_gib = (usable_raw_gib - k.vram_reserve_gib).max(0.0);
         let cpu_only = gpu.is_none() || usable_vram_gib < 2.5;
         let ram_total_gib = hw.ram.total_bytes as f64 / GIB;
 
@@ -39,15 +264,41 @@ impl Budget {
             if mts > 0.0 { mts * 16.0 / 1000.0 * 0.75 } else { 30.0 }
         };
         let gb = bench.and_then(|b| b.gpu.as_ref());
+
+        let bench_threads = bench.map(|b| b.ram_threads.max(1)).unwrap_or(0);
+        let threads = match (k.threads, bench_threads) {
+            (Some(t), 0) => t,
+            (Some(t), bt) => t.min(bt),
+            (None, bt) => bt,
+        };
+        let ram_bw_full = bench.map(|b| b.ram_read_gbs).filter(|v| *v > 1.0).unwrap_or(est_ram_bw);
+        // Scale RAM bandwidth between the 1-thread and full-thread measurements.
+        let ram_bw_gbs = match bench {
+            Some(b) if bench_threads > 1 && threads < bench_threads => {
+                let one = b.ram_read_gbs_1t.max(0.5).min(ram_bw_full);
+                if threads <= 1 {
+                    one
+                } else {
+                    let f = (threads - 1) as f64 / (bench_threads - 1) as f64;
+                    one + (ram_bw_full - one) * f
+                }
+            }
+            _ => ram_bw_full,
+        };
+
         Budget {
             cpu_only,
             usable_vram_gib,
             ram_total_gib,
             ram_budget_gib: (ram_total_gib - RAM_RESERVED_GIB).max(2.0),
             gpu_bw_gbs: gb.map(|g| g.vram_bw_gbs).filter(|v| *v > 1.0).unwrap_or(250.0),
-            ram_bw_gbs: bench.map(|b| b.ram_read_gbs).filter(|v| *v > 1.0).unwrap_or(est_ram_bw),
+            ram_bw_gbs,
             pcie_gbs: gb.map(|g| g.h2d_gbs).filter(|v| *v > 0.1).unwrap_or(12.0),
             measured: bench.is_some(),
+            threads,
+            max_speed: k.max_speed,
+            gpu_expert_cap: k.gpu_expert_cap,
+            vram_reserve_gib: k.vram_reserve_gib,
         }
     }
 
@@ -61,6 +312,10 @@ impl Budget {
             .set("ram_bw_gbs", self.ram_bw_gbs)
             .set("pcie_gbs", self.pcie_gbs)
             .set("measured", self.measured)
+            .set("threads", if self.threads == 0 { None } else { Some(self.threads as f64) })
+            .set("max_speed", self.max_speed)
+            .set("gpu_expert_cap", self.gpu_expert_cap)
+            .set("vram_reserve_gb", self.vram_reserve_gib)
     }
 }
 
@@ -154,7 +409,8 @@ fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_
     if cache_gib < 0.0 {
         return None;
     }
-    let resident = ((cache_gib * GIB) / hot_each).floor().min(n);
+    // GPU offload knob: never keep more than gpu_expert_cap of the experts in VRAM.
+    let resident = ((cache_gib * GIB) / hot_each).floor().min(n).min((n * b.gpu_expert_cap).floor());
     let residency = resident / n;
     let ram_slots = ((b.ram_budget_gib * GIB - embed).max(0.0) / cold_each).min(n);
     let dynamic = ram_slots >= n;
@@ -217,23 +473,39 @@ pub fn context_max(m: &ModelSpec, p: Option<&Plan>, b: &Budget) -> u32 {
     STEPS.iter().copied().filter(|s| *s <= fit).max().unwrap_or(4096) as u32
 }
 
+/// Pack-level guards shared by the default and max-speed selectors.
+fn pack_acceptable(p: &Pack, plan: &Plan, b: &Budget) -> bool {
+    if !b.cpu_only && plan.residency < 0.08 && p.rank > 1 {
+        return false;
+    }
+    if p.id == "max" && (b.cpu_only || plan.residency < 0.5) {
+        return false;
+    }
+    true
+}
+
 pub fn best_plan(m: &ModelSpec, b: &Budget) -> Option<Plan> {
     if !m.variants.is_empty() {
         let plans: Vec<(u8, Plan)> = m.variants.iter().filter_map(|v| plan_variant(m, v, b).map(|p| (v.quality, p))).collect();
+        if b.max_speed {
+            return plans.into_iter().map(|(_, p)| p).max_by(|x, y| x.tok_s_high.total_cmp(&y.tok_s_high));
+        }
         let roomy = plans.iter().filter(|(_, p)| p.mode != "disk-assisted").max_by_key(|(q, _)| *q).map(|(_, p)| p.clone());
         return roomy.or_else(|| plans.into_iter().map(|(_, p)| p).max_by(|x, y| x.tok_s_high.total_cmp(&y.tok_s_high)));
     }
     let mut packs = packs_for(m);
     packs.sort_by(|x, y| y.rank.cmp(&x.rank));
+    if b.max_speed {
+        return packs
+            .iter()
+            .filter_map(|p| plan_model(m, p, b).filter(|plan| pack_acceptable(p, plan, b)))
+            .max_by(|x, y| x.tok_s_high.total_cmp(&y.tok_s_high));
+    }
     for p in &packs {
         if let Some(plan) = plan_model(m, p, b) {
-            if !b.cpu_only && plan.residency < 0.08 && p.rank > 1 {
-                continue;
+            if pack_acceptable(p, &plan, b) {
+                return Some(plan);
             }
-            if p.id == "max" && (b.cpu_only || plan.residency < 0.5) {
-                continue;
-            }
-            return Some(plan);
         }
     }
     None
@@ -320,8 +592,15 @@ fn warnings(hw: &HwReport, b: &Budget) -> Vec<Json> {
     w
 }
 
+/// Recommendation using env-derived knobs (see `env_knobs`).
 pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
-    let b = Budget::from(hw, bench);
+    recommend_with(hw, bench, &env_knobs())
+}
+
+/// Recommendation with explicit knobs (e.g. resolved from CLI args).
+pub fn recommend_with(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs) -> Json {
+    log_knobs(k, "tuner.recommend");
+    let b = Budget::with_knobs(hw, bench, k);
     let t = tier(hw, &b);
     let mut models: Vec<(ModelSpec, Option<Plan>)> = catalog::MODELS.iter().map(|m| (*m, best_plan(m, &b))).collect();
 
@@ -357,7 +636,7 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
                 .set("turbo", crate::runtime::drafter_dir(m.id).is_some())
                 .set("arch", m.arch)
                 .set("runs", crate::model::SUPPORTED.contains(&m.arch))
-            .set("tools", matches!(m.arch, "qwen4exp" | "qwen35moe" | "qwen3moe" | "lfm2moe"))
+                .set("tools", matches!(m.arch, "qwen4exp" | "qwen35moe" | "qwen3moe" | "lfm2moe"))
                 .set("fits", p.is_some())
                 .set("best", Some(m.id) == best)
                 .set("fastest", Some(m.id) == fastest);
@@ -406,6 +685,7 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
     Json::obj()
         .set("tier", Json::obj().set("gpu_class", t.gpu_class).set("headline", t.headline).set("primary_target", t.primary_target))
         .set("budget", b.to_json())
+        .set("knobs", k.to_json())
         .set("warnings", warnings(hw, &b))
         .set("models", list)
         .set(
@@ -413,6 +693,289 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
             "Speeds come from LocalMaxxer's cost model, calibrated on real runs of the engine and scaled by your measured RAM, VRAM and PCIe speeds.",
         )
 }
+
+// ---------------------------------------------------------------------------
+// Explanations and `check` report
+// ---------------------------------------------------------------------------
+
+fn explain_item(field: &str, value: String, why: String) -> Json {
+    Json::obj().set("field", field).set("value", value).set("why", why)
+}
+
+/// Why each plan field has the value it does. One entry per plan field.
+pub fn explain_plan(m: &ModelSpec, p: &Plan, b: &Budget) -> Vec<Json> {
+    let n = m.expert_count;
+    let pack_why = if !m.variants.is_empty() {
+        "A fixed variant. Picked as the highest-quality variant that streams no experts from SSD (fastest fitting variant if none do).".to_string()
+    } else if b.max_speed {
+        "max-speed: the fastest pack whose residency and disk guards pass.".to_string()
+    } else {
+        "Highest-rank pack that passes the guards (residency >= 8% unless it is the base pack, and no disk-streaming overflow). Lower packs are used only when higher ones do not fit.".to_string()
+    };
+    let mode_why = match p.mode {
+        "all-in-vram" => "Every expert fits in VRAM after the dense body and 32K KV cache.".to_string(),
+        "dynamic-cache" => "RAM holds all cold experts, so the VRAM cache is refreshed on demand.".to_string(),
+        "disk-assisted" => "Not all experts fit in VRAM or RAM; the rest stream from SSD.".to_string(),
+        "per-chat-cache" => "Experts split across VRAM and RAM; the VRAM cache is kept per chat.".to_string(),
+        "cpu-only" => "No usable discrete GPU (or under 2.5 GiB VRAM after reserve): experts run from RAM.".to_string(),
+        "cpu-disk" => "No usable discrete GPU, and RAM cannot hold every expert, so some stream from SSD.".to_string(),
+        other => format!("Mode {other}."),
+    };
+    let cap_note = if b.gpu_expert_cap < 1.0 { format!(", capped at {:.0}% by gpu-expert-cap", b.gpu_expert_cap * 100.0) } else { String::new() };
+    vec![
+        explain_item("pack", p.pack_label.to_string(), pack_why),
+        explain_item("mode", p.mode.to_string(), mode_why),
+        explain_item(
+            "experts_resident",
+            format!("{}/{}", p.experts_resident, n),
+            format!("VRAM cache of {:.2} GiB divided by one hot expert, rounded down, and capped at all experts{cap_note}.", p.vram_cache_gib),
+        ),
+        explain_item(
+            "residency",
+            format!("{:.0}%", p.residency * 100.0),
+            "experts_resident / expert_count.".to_string(),
+        ),
+        explain_item(
+            "hit_rate",
+            format!("{:.0}%", p.hit_rate * 100.0),
+            "Share of routed-expert reads served from VRAM: 1 - (1 - residency)^3.9, +3% when dynamic, capped at 97% unless fully resident.".to_string(),
+        ),
+        explain_item(
+            "vram_cache_gb",
+            format!("{:.2}", p.vram_cache_gib),
+            format!(
+                "Usable VRAM {:.2} GiB - runtime {:.2} - KV cache at 32K {:.2} - dense body.",
+                b.usable_vram_gib, VRAM_RUNTIME_GIB, m.kv_gb_32k
+            ),
+        ),
+        explain_item(
+            "ram_needed_gb",
+            format!("{:.2}", p.ram_needed_gib),
+            format!("Cold experts that fit the RAM budget of {:.1} GiB (total {:.1} minus {:.2} reserved), plus embeddings.", b.ram_budget_gib, b.ram_total_gib, RAM_RESERVED_GIB),
+        ),
+        explain_item(
+            "tok_s",
+            format!("{:.1}-{:.1}", p.tok_s_low, p.tok_s_high),
+            format!(
+                "Bandwidth model: dense read at {:.0} GB/s x {:.2} + max(VRAM hits, RAM misses) + layer sync + fixed overhead. Low = 75% of high.",
+                b.gpu_bw_gbs, GPU_DENSE_EFF
+            ),
+        ),
+        explain_item(
+            "ram_bw",
+            format!("{:.1} GB/s", b.ram_bw_gbs),
+            if b.threads == 0 {
+                "Estimated from RAM speed (not benchmarked).".to_string()
+            } else {
+                format!("Measured RAM read bandwidth scaled for {} thread(s).", b.threads)
+            },
+        ),
+        explain_item(
+            "prefill_8k_s",
+            format!("{:.0}s", p.prefill_8k_s),
+            format!("An 8K prompt streams missing experts over PCIe at {:.1} GB/s, plus compute.", b.pcie_gbs),
+        ),
+        explain_item(
+            "download_gb",
+            format!("{:.1}", p.download_gb),
+            "Pack bit-widths applied to hot and cold experts, dense body, and embeddings.".to_string(),
+        ),
+    ]
+}
+
+fn plan_json(p: &Plan) -> Json {
+    Json::obj()
+        .set("pack", p.pack_id)
+        .set("pack_label", p.pack_label)
+        .set("mode", p.mode)
+        .set("tok_s_low", p.tok_s_low)
+        .set("tok_s_high", p.tok_s_high)
+        .set("experts_resident", p.experts_resident)
+        .set("residency", p.residency)
+        .set("vram_cache_gb", p.vram_cache_gib)
+        .set("ram_needed_gb", p.ram_needed_gib)
+        .set("download_gb", p.download_gb)
+}
+
+/// `check` subcommand report: hardware, tier, budget, knobs, and for every
+/// catalog model the chosen plan with a per-field explanation.
+pub fn check_report(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs) -> Json {
+    log_knobs(k, "tuner.check");
+    let b = Budget::with_knobs(hw, bench, k);
+    let t = tier(hw, &b);
+    let models: Vec<Json> = catalog::MODELS
+        .iter()
+        .map(|m| {
+            let p = best_plan(m, &b);
+            let mut j = Json::obj().set("id", m.id).set("name", m.name).set("fits", p.is_some());
+            match &p {
+                Some(p) => {
+                    j.push("plan", plan_json(p));
+                    j.push("context_max", context_max(m, Some(p), &b) as u64);
+                    j.push("why", explain_plan(m, p, &b));
+                }
+                None => {
+                    j.push("reason", "No pack passes the VRAM, RAM and SSD-streaming guards with this budget.");
+                }
+            }
+            j
+        })
+        .collect();
+    Json::obj()
+        .set("tier", Json::obj().set("gpu_class", t.gpu_class).set("headline", t.headline))
+        .set("hardware", hw.to_json())
+        .set("benchmarked", bench.is_some())
+        .set("budget", b.to_json())
+        .set("knobs", k.to_json())
+        .set("models", models)
+}
+
+/// Plain-text version of `check_report`, for terminal output.
+pub fn check_text(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs) -> String {
+    let b = Budget::with_knobs(hw, bench, k);
+    let t = tier(hw, &b);
+    let mut s = String::new();
+    s.push_str(&format!("LocalMaxxer check: {}\n", t.headline));
+    s.push_str(&format!(
+        "  VRAM usable {:.2} GiB (reserve {:.2}), RAM {:.1} GiB (budget {:.1}), GPU BW {:.0} GB/s, RAM BW {:.1} GB/s, PCIe {:.1} GB/s{}\n",
+        b.usable_vram_gib,
+        b.vram_reserve_gib,
+        b.ram_total_gib,
+        b.ram_budget_gib,
+        b.gpu_bw_gbs,
+        b.ram_bw_gbs,
+        b.pcie_gbs,
+        if b.measured { "" } else { "  (not benchmarked: estimates)" }
+    ));
+    s.push_str(&format!(
+        "  Knobs: preset={} max_speed={} threads={} gpu_expert_cap={:.2}\n",
+        k.preset,
+        k.max_speed,
+        if b.threads == 0 { "auto".to_string() } else { b.threads.to_string() },
+        k.gpu_expert_cap
+    ));
+    for m in catalog::MODELS {
+        match best_plan(m, &b) {
+            Some(p) => {
+                s.push_str(&format!(
+                    "\n{} -> {} [{}] {:.1}-{:.1} tok/s, experts on GPU {}/{}\n",
+                    m.name, p.pack_label, p.mode, p.tok_s_low, p.tok_s_high, p.experts_resident, m.expert_count
+                ));
+                for e in explain_plan(m, &p, &b) {
+                    s.push_str(&format!(
+                        "    {:<17} = {:<12} {}\n",
+                        e.str_of("field").unwrap_or(""),
+                        e.str_of("value").unwrap_or(""),
+                        e.str_of("why").unwrap_or("")
+                    ));
+                }
+            }
+            None => s.push_str(&format!("\n{}: does not fit this budget\n", m.name)),
+        }
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark report
+// ---------------------------------------------------------------------------
+
+/// Measurements from one real generation run. Filled by the caller.
+#[derive(Clone, Debug, Default)]
+pub struct GenStats {
+    pub model_id: String,
+    pub pack_id: String,
+    /// Threads used for the run (0 = auto).
+    pub threads: usize,
+    /// Model load wall time, seconds.
+    pub load_s: f64,
+    /// Time to first token, seconds (prefill included).
+    pub ttft_s: f64,
+    /// Generated tokens, excluding the first (decode phase).
+    pub tokens: u64,
+    /// Decode wall time, seconds.
+    pub decode_s: f64,
+    /// Peak process RAM and VRAM in GiB (0 = not measured).
+    pub ram_gib: f64,
+    pub vram_gib: f64,
+}
+
+impl GenStats {
+    pub fn tok_s(&self) -> f64 {
+        if self.decode_s > 0.0 { self.tokens as f64 / self.decode_s } else { 0.0 }
+    }
+}
+
+/// Run `f` and return its value with elapsed seconds.
+pub fn timed<T>(f: impl FnOnce() -> T) -> (T, f64) {
+    let t = Instant::now();
+    let v = f();
+    (v, t.elapsed().as_secs_f64())
+}
+
+/// Resident set size of this process in GiB, via `ps`. None if unavailable.
+pub fn self_rss_gib() -> Option<f64> {
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", pid.as_str()]).output().ok()?;
+    let kb: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some(kb * 1024.0 / GIB)
+}
+
+/// `benchmark` report: measured tok/s, TTFT, load time and memory, next to
+/// the planner's prediction for the same model. Also logged to diaglog.
+pub fn benchmark_report(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs, g: &GenStats) -> Json {
+    let b = Budget::with_knobs(hw, bench, k);
+    let tok = g.tok_s();
+    let pred = catalog::MODELS.iter().find(|m| m.id == g.model_id.as_str()).and_then(|m| best_plan(m, &b));
+    let ratio = pred.as_ref().filter(|p| p.tok_s_high > 0.0).map(|p| tok / p.tok_s_high);
+    let j = Json::obj()
+        .set("model", g.model_id.as_str())
+        .set("pack", g.pack_id.as_str())
+        .set("threads", if g.threads == 0 { None } else { Some(g.threads as f64) })
+        .set("tokens", g.tokens as f64)
+        .set("decode_s", g.decode_s)
+        .set("tok_s", tok)
+        .set("ttft_s", g.ttft_s)
+        .set("load_s", g.load_s)
+        .set("memory", Json::obj().set("ram_gb", g.ram_gib).set("vram_gb", g.vram_gib))
+        .set("predicted_tok_s_low", pred.as_ref().map(|p| p.tok_s_low))
+        .set("predicted_tok_s_high", pred.as_ref().map(|p| p.tok_s_high))
+        .set("measured_vs_predicted", ratio)
+        .set("knobs", k.to_json())
+        .set("budget", b.to_json());
+    diaglog::log(
+        "info",
+        "bench",
+        format!("benchmark {}: {:.2} tok/s, TTFT {:.2}s, load {:.2}s", g.model_id, tok, g.ttft_s, g.load_s),
+        Json::obj().set("tok_s", tok).set("ttft_s", g.ttft_s).set("load_s", g.load_s).set("ram_gb", g.ram_gib).set("vram_gb", g.vram_gib),
+    );
+    j
+}
+
+/// Plain-text version of `benchmark_report`.
+pub fn benchmark_text(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs, g: &GenStats) -> String {
+    let b = Budget::with_knobs(hw, bench, k);
+    let pred = catalog::MODELS.iter().find(|m| m.id == g.model_id.as_str()).and_then(|m| best_plan(m, &b));
+    let mut s = format!("Benchmark: {} [{}]\n", g.model_id, if g.pack_id.is_empty() { "-" } else { g.pack_id.as_str() });
+    s.push_str(&format!("  tok/s     {:.2}  ({} tokens in {:.2}s)\n", g.tok_s(), g.tokens, g.decode_s));
+    s.push_str(&format!("  TTFT      {:.2}s\n", g.ttft_s));
+    s.push_str(&format!("  load      {:.2}s\n", g.load_s));
+    if g.ram_gib > 0.0 || g.vram_gib > 0.0 {
+        s.push_str(&format!("  memory    RAM {:.2} GiB, VRAM {:.2} GiB\n", g.ram_gib, g.vram_gib));
+    } else {
+        s.push_str("  memory    not measured\n");
+    }
+    s.push_str(&format!("  threads   {}\n", if g.threads == 0 { "auto".to_string() } else { g.threads.to_string() }));
+    match pred {
+        Some(p) => s.push_str(&format!("  predicted {:.1}-{:.1} tok/s ({} / {})\n", p.tok_s_low, p.tok_s_high, p.pack_label, p.mode)),
+        None => s.push_str("  predicted does not fit this budget\n"),
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Simulation (unchanged behavior)
+// ---------------------------------------------------------------------------
 
 pub fn simulate(vram: f64, ram: f64, gpu_bw: f64, ram_bw: f64, pcie: f64) -> String {
     let b = Budget {
@@ -424,6 +987,10 @@ pub fn simulate(vram: f64, ram: f64, gpu_bw: f64, ram_bw: f64, pcie: f64) -> Str
         ram_bw_gbs: ram_bw,
         pcie_gbs: pcie,
         measured: true,
+        threads: 0,
+        max_speed: false,
+        gpu_expert_cap: 1.0,
+        vram_reserve_gib: 0.0,
     };
     let mut out = format!(
         "Simulated PC: {vram:.1} GB usable VRAM ({gpu_bw:.0} GB/s), {ram:.0} GB RAM ({ram_bw:.0} GB/s, {:.1} GB for models), PCIe {pcie:.1} GB/s\n",

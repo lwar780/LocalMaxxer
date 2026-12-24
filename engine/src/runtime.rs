@@ -370,7 +370,7 @@ pub fn find_variant(id: &str, prefer: Option<&str>) -> Option<PathBuf> {
             dirs.push(root.join(p));
         }
     }
-    if let Some(spec) = crate::catalog::MODELS.iter().find(|m| m.id == id) {
+    if let Some(spec) = crate::catalog::models().iter().find(|m| m.id == id) {
         let mut vs: Vec<&crate::catalog::Variant> = spec.variants.iter().collect();
         vs.sort_by_key(|v| (Some(v.id) != prefer, std::cmp::Reverse(v.quality)));
         dirs.extend(vs.iter().map(|v| root.join(v.dir)));
@@ -406,11 +406,78 @@ pub fn drafter_dir(id: &str) -> Option<PathBuf> {
     rd.flatten().map(|e| e.path()).find(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).map(|n| n == "turbo").unwrap_or(false) && p.join("model.safetensors").is_file() && p.join("config.json").is_file())
 }
 
+static EXPLICIT_GGUF: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Pin the engine to one GGUF given by `--gguf` / `--model-path`. The header is checked first.
+/// Once set, `resolve` and `load` use this file and skip the catalog lookup.
+pub fn set_explicit_gguf(path: PathBuf) -> Result<(), String> {
+    let ver = crate::local_models::check_gguf_header(&path).map_err(|e| format!("--gguf {}: {e}", path.display()))?;
+    diaglog::log("info", "models", format!("using explicit GGUF {} (version {ver}); catalog lookup skipped", path.display()), crate::json::Json::Null);
+    EXPLICIT_GGUF.set(path).map_err(|_| "explicit GGUF already set".to_string())
+}
+
+/// Choose the GGUF to load for `id`: the explicit file if one was set, else the best downloaded
+/// variant from the catalog or a local manifest. The variant id is returned when known.
+/// A missing model returns the `explain_missing` report, which is also written to diaglog.
+pub fn resolve(id: &str, prefer: Option<&str>) -> Result<(PathBuf, Option<String>), String> {
+    if let Some(p) = EXPLICIT_GGUF.get() {
+        return Ok((p.clone(), None));
+    }
+    if let Some(p) = find_variant(id, prefer) {
+        let used = variant_id_of(id, &p);
+        return Ok((p, used));
+    }
+    let why = crate::local_models::explain_missing(&models_dir(), id, prefer);
+    diaglog::log("warn", "models", why.as_str(), crate::json::Json::Null);
+    Err(format!("{id} is not downloaded: {why}"))
+}
+
+/// Variant id for a GGUF at `<models>/<id>/<dir>/...`, from the catalog or a local manifest.
+fn variant_id_of(id: &str, path: &Path) -> Option<String> {
+    let dir = path.parent()?.file_name()?.to_str()?;
+    if let Some(v) = crate::catalog::models().iter().find(|m| m.id == id).and_then(|m| m.variants.iter().find(|v| v.dir == dir)) {
+        return Some(v.id.to_string());
+    }
+    crate::local_models::discover_local(&models_dir()).into_iter().find(|v| v.model_id == id && v.dir == dir).map(|v| v.id)
+}
+
+/// Model ids with at least one loadable GGUF: catalog models first, then local-only models.
+pub fn downloaded_ids() -> Vec<String> {
+    let mut ids: Vec<String> = crate::catalog::models().iter().filter(|m| find_model_file(m.id).is_some()).map(|m| m.id.to_string()).collect();
+    for v in crate::local_models::discover_local(&models_dir()) {
+        if !ids.contains(&v.model_id) && find_model_file(&v.model_id).is_some() {
+            ids.push(v.model_id.clone());
+        }
+    }
+    ids
+}
+
+/// Local variants found under the models dir, with manifest verification, for the hello message.
+pub fn local_variant_report() -> Vec<crate::json::Json> {
+    use crate::json::Json;
+    let root = models_dir();
+    crate::local_models::discover_local(&root)
+        .into_iter()
+        .map(|v| {
+            let dir = root.join(&v.model_id).join(&v.dir);
+            let verified = crate::local_models::verify_manifest(&dir).ok();
+            Json::obj().set("model", v.model_id.as_str()).set("variant", v.id.as_str()).set("dir", dir.display().to_string()).set("verified", verified)
+        })
+        .collect()
+}
+
+/// Log the models dir, local variant count and catalog size. Call once at startup.
+pub fn log_startup() {
+    let root = models_dir();
+    let n = crate::local_models::discover_local(&root).len();
+    let msg = format!("models dir {} has {n} local variant(s); catalog has {} model(s)", root.display(), crate::catalog::models().len());
+    diaglog::log("info", "models", msg.as_str(), crate::json::Json::Null);
+}
+
 pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turbo: bool) -> Result<(Engine, Option<String>), String> {
     let tdir = if turbo { drafter_dir(id) } else { None };
     let mut active = false;
-    let path = find_variant(id, prefer).ok_or(format!("{id} is not downloaded yet"))?;
-    let used = path.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).and_then(|dir| crate::catalog::MODELS.iter().find(|m| m.id == id).and_then(|m| m.variants.iter().find(|v| v.dir == dir)).map(|v| v.id.to_string()));
+    let (path, used) = resolve(id, prefer)?;
     ipc::log("info", format!("loading {}", path.display()));
     let usage_path = path.parent().map(|p| p.join("expert-usage.bin")).unwrap_or_else(|| PathBuf::from("expert-usage.bin"));
     let tok = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(&path)?)?;

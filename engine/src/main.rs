@@ -166,7 +166,7 @@ fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: 
         let h = ensure_hw(state);
         let bench = lock(state).bench.clone();
         let b = tuner::Budget::from(&h, bench.as_ref());
-        variant.map(|v| v.to_string()).or_else(|| catalog::MODELS.iter().find(|m| m.id == id).and_then(|m| tuner::best_plan(m, &b)).map(|p| p.pack_id.to_string()))
+        variant.map(|v| v.to_string()).or_else(|| catalog::models().iter().find(|m| m.id == id).and_then(|m| tuner::best_plan(m, &b)).map(|p| p.pack_id.to_string()))
     };
     let (engine, used) = runtime::load(id, compute_threads(), context, prefer.as_deref(), turbo)?;
     let engine = Arc::new(engine);
@@ -199,8 +199,8 @@ fn handle(msg: Json, state: &Shared) {
     let id = msg.str_of("id").map(str::to_string);
     match typ.as_str() {
         "hello" => {
-            let downloaded: Vec<Json> = catalog::MODELS.iter().filter(|m| runtime::find_model_file(m.id).is_some()).map(|m| Json::from(m.id)).collect();
-            ipc::send(&hello().set("id", id.as_deref()).set("downloaded", downloaded));
+            let downloaded: Vec<Json> = runtime::downloaded_ids().iter().map(|id| Json::from(id.as_str())).collect();
+            ipc::send(&hello().set("id", id.as_deref()).set("downloaded", downloaded).set("local_variants", runtime::local_variant_report()));
             ipc::send(&model_state(&lock(state), "status"));
         }
 
@@ -622,6 +622,7 @@ fn spawn_parent_watch(pid: u32) {
 
 fn serve(parent_pid: Option<u32>) {
     ipc::log("info", format!("lmx-engine {VERSION} serving with {} compute threads", compute_threads()));
+    runtime::log_startup();
     desktop::restore_cursor();
     if let Some(pid) = parent_pid {
         spawn_parent_watch(pid);
@@ -1157,10 +1158,34 @@ per verify pass: draft {:.1} ms · verify {:.1} ms · MTP fill {:.1} ms · rollb
     Ok((n, tries, acc))
 }
 
+/// Install the external model catalog: `LMX_CATALOG`, else `<models>/models.json` when present.
+/// Failures are logged and the built-in catalog is kept.
+fn init_catalog() {
+    let path = std::env::var("LMX_CATALOG").ok().filter(|p| !p.is_empty()).map(std::path::PathBuf::from).or_else(|| {
+        let p = runtime::models_dir().join("models.json");
+        p.is_file().then_some(p)
+    });
+    let Some(path) = path else { return };
+    match catalog::init(&path) {
+        Ok(n) => diaglog::log("info", "catalog", format!("loaded {n} external model entr(y/ies) from {}", path.display()), Json::Null),
+        Err(e) => diaglog::log("warn", "catalog", format!("ignored external catalog {}: {e}", path.display()), Json::Null),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    init_catalog();
+    if let Some(p) = local_models::parse_explicit_gguf_arg(&args) {
+        if let Err(e) = runtime::set_explicit_gguf(p) {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
     let arg_f = |i: usize| args.get(i).and_then(|s| s.parse::<f64>().ok());
-    match args.first().map(String::as_str) {
+    // `--gguf` / `--model-path` before any subcommand means "serve, with this file pinned".
+    let is_gguf_flag = |a: &str| a == "--gguf" || a == "--model-path" || a.starts_with("--gguf=") || a.starts_with("--model-path=");
+    let first = args.first().map(String::as_str).filter(|a| !is_gguf_flag(*a));
+    match first {
         None | Some("serve") | Some("--parent-pid") => {
             let pid = args.iter().position(|a| a == "--parent-pid").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok());
             serve(pid);

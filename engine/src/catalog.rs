@@ -1,3 +1,7 @@
+use crate::json::{self, Json};
+use std::path::Path;
+use std::sync::OnceLock;
+
 #[derive(Clone, Copy)]
 pub struct ModelSpec {
     pub id: &'static str,
@@ -118,3 +122,123 @@ pub const PACKS: &[Pack] = &[
 ];
 
 pub const NATIVE_PACK: Pack = Pack { id: "native", label: "Native 4-bit", hot_bpw: 4.25, cold_bpw: 4.25, body_bpw: 5.5, rank: 3, note: "Official MXFP4 release" };
+
+// ---------- external catalog ----------
+
+static ACTIVE: OnceLock<Vec<ModelSpec>> = OnceLock::new();
+
+/// Active catalog: built-in `MODELS`, plus external entries installed by `init`.
+/// Read this instead of `MODELS` so external catalogs take effect.
+pub fn models() -> &'static [ModelSpec] {
+    ACTIVE.get_or_init(|| MODELS.to_vec()).as_slice()
+}
+
+/// Load an external JSON catalog and make it the active catalog.
+/// Must run before the first `models()` call; a second call returns an error.
+/// An entry whose `id` matches a built-in model overrides only the fields it sets
+/// (variants, if given, replace the whole list). Other entries are added.
+/// Returns the number of external entries read.
+pub fn init(path: &Path) -> Result<usize, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read: {e}"))?;
+    let ext = parse_external(&text)?;
+    let n = ext.len();
+    let mut all = MODELS.to_vec();
+    for m in ext {
+        match all.iter_mut().find(|b| b.id == m.id) {
+            Some(slot) => *slot = m,
+            None => all.push(m),
+        }
+    }
+    ACTIVE.set(all).map_err(|_| "catalog already initialised".to_string())?;
+    Ok(n)
+}
+
+/// Parse a catalog document: a JSON array of models, or an object with a `models` array.
+pub fn parse_external(text: &str) -> Result<Vec<ModelSpec>, String> {
+    let root = json::parse(text)?;
+    let list = root
+        .as_arr()
+        .or_else(|| root.get("models").and_then(|m| m.as_arr()))
+        .ok_or("expected a JSON array or an object with a \"models\" array")?;
+    list.iter()
+        .enumerate()
+        .map(|(i, j)| {
+            let id = j.str_of("id").filter(|s| !s.is_empty()).ok_or_else(|| format!("entry {i} has no \"id\""))?;
+            let base = MODELS.iter().find(|b| b.id == id).copied();
+            parse_model(j, id, base).map_err(|e| format!("model {id:?}: {e}"))
+        })
+        .collect()
+}
+
+fn leak(s: &str) -> &'static str {
+    Box::leak(s.to_owned().into_boxed_str())
+}
+
+fn parse_model(j: &Json, id: &str, base: Option<ModelSpec>) -> Result<ModelSpec, String> {
+    let mut m = base.unwrap_or(ModelSpec {
+        id: leak(id),
+        arch: "",
+        name: leak(id),
+        short: leak(id),
+        maker: "",
+        released: "",
+        context: "",
+        blurb: "",
+        aa_index: None,
+        smarts: 0,
+        expert_params: 0.0,
+        expert_count: 0,
+        routed_params_per_token: 0.0,
+        body_params: 0.0,
+        embed_params: 0.0,
+        side_table_gb: 0.0,
+        kv_gb_32k: 0.0,
+        native_expert_bpw: None,
+        has_mtp: false,
+        phase: "",
+        layers: 0,
+        variants: &[],
+        kv_kb_per_token: 0.0,
+        max_context: 0,
+    });
+    macro_rules! text {
+        ($($f:ident),*) => { $( if let Some(v) = j.str_of(stringify!($f)) { m.$f = leak(v); } )* };
+    }
+    macro_rules! num {
+        ($($f:ident),*) => { $( if let Some(v) = j.num_of(stringify!($f)) { m.$f = v as _; } )* };
+    }
+    text!(arch, name, short, maker, released, context, blurb, phase);
+    num!(smarts, expert_params, expert_count, routed_params_per_token, body_params, embed_params, side_table_gb, kv_gb_32k, layers, kv_kb_per_token, max_context);
+    if let Some(v) = j.get("aa_index") {
+        m.aa_index = v.as_f64();
+    }
+    if let Some(v) = j.get("native_expert_bpw") {
+        m.native_expert_bpw = v.as_f64();
+    }
+    if let Some(v) = j.bool_of("has_mtp") {
+        m.has_mtp = v;
+    }
+    if let Some(arr) = j.get("variants").and_then(|v| v.as_arr()) {
+        let vs = arr.iter().map(parse_variant).collect::<Result<Vec<_>, _>>()?;
+        m.variants = Box::leak(vs.into_boxed_slice());
+    }
+    if m.variants.is_empty() {
+        return Err("no variants (each needs \"id\" and \"dir\")".into());
+    }
+    Ok(m)
+}
+
+fn parse_variant(j: &Json) -> Result<Variant, String> {
+    let id = j.str_of("id").filter(|s| !s.is_empty()).ok_or("variant needs \"id\"")?;
+    let dir = j.str_of("dir").filter(|s| !s.is_empty()).ok_or("variant needs \"dir\"")?;
+    Ok(Variant {
+        id: leak(id),
+        label: leak(j.str_of("label").unwrap_or(id)),
+        note: leak(j.str_of("note").unwrap_or("")),
+        expert_bpw: j.num_of("expert_bpw").unwrap_or(0.0),
+        body_bpw: j.num_of("body_bpw").unwrap_or(0.0),
+        download_gb: j.num_of("download_gb").unwrap_or(0.0),
+        dir: leak(dir),
+        quality: j.num_of("quality").unwrap_or(0.0).clamp(0.0, 255.0) as u8,
+    })
+}
