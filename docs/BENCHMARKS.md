@@ -148,3 +148,32 @@ For each A/B pair, record:
 - Both `tok_s` and `ttft_s` values, and the percentage deltas.
 - Whether the regression warning fired.
 - Any `cuda_gemm` `error` line, and the skip reasons seen.
+
+## Recording route switches in the A/B record
+
+Each `cuda_gemm` route switch is logged as `info` `route switch <from> -> <to>` (`vulkan`, `cuda`).
+The line is written when the engine that runs a dense GEMM changes between two consecutive GEMMs.
+The detail holds `kind`, `rows`, `cols` and `n` for the GEMM that caused the change.
+
+The current engine has no VRAM eviction in the CUDA weight cache (see SETUP.md, section 7).
+So a switch does not come from an eviction. Record every switch, and explain it from the
+weight kinds and shapes in its detail. Treat an unexplained switch as a finding to report.
+
+For each leg, capture the `cuda_gemm` and `cuda_prefill` entries from the diaglog, with
+`diag_logs` filtered by `scope` and `level`, or from stderr:
+
+1. Scope `cuda_gemm`, all levels: the `route switch` lines, the `skip, using vulkan` lines, and any `error` line.
+2. Scope `cuda_prefill`: the `prefill route=` line that sets the route for the leg.
+3. Startup line: the `LMX_CUDA` and `LMX_MAX_BATCH` values and the effective `batch=` value.
+
+Add these fields to the A/B record for each pair:
+
+- `LMX_CUDA` and `LMX_MAX_BATCH` values for each leg, and the effective `batch=`.
+- Count of `route switch` lines per leg, with the first and last switch detail (`kind`, `rows`, `cols`, `n`).
+- Distinct `skip, using vulkan` reasons seen. Each reason is logged once per process, so repeats do not appear.
+- Whether any `error` line appeared, and whether the route is tripped (`disabled for this process`).
+- For the CUDA leg: the route line (`prefill route=cuda`) and whether any switch happened after the first GEMM of the prefill.
+
+Use the switch counts to judge the route comparison. If the CUDA leg has switches and the
+Vulkan leg has none, the timing difference may come from the route mix, not from the CUDA kernel
+alone. Report the timing with the switch counts beside it.

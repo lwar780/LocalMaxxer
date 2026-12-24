@@ -531,6 +531,16 @@ pub fn log_startup() {
             .set("max_batch", max_batch().to_string())
             .set("models_dir", root.display().to_string()),
     );
+    let vram_note = match free_vram_bytes() {
+        Some(b) => format!("{:.2} GB", b as f64 / 1e9),
+        None => "unknown".to_string(),
+    };
+    diaglog::log(
+        "info",
+        CUDA_SCOPE,
+        format!("startup: LMX_CUDA effective mode={cuda_policy} ({cuda_note}), free VRAM {vram_note}"),
+        Json::obj().set("cuda_policy", cuda_policy).set("cuda_note", cuda_note).set("free_vram_gb", free_vram_bytes().map(|b| b as f64 / 1e9)),
+    );
 }
 
 /// Logs a failed load stage with the file it failed on, and returns the message for the caller.
@@ -703,6 +713,18 @@ pub struct PrefillPlan {
 /// so a broken driver logs once instead of once per matmul.
 static CUDA_TRIPPED: AtomicBool = AtomicBool::new(false);
 
+/// Free VRAM in bytes on the primary GPU, from the load-time hardware probe. `None` when the
+/// driver does not report usage (VK_EXT_memory_budget missing).
+fn free_vram_bytes() -> Option<u64> {
+    let probe = crate::hw::probe();
+    let (budget, used, heap) = probe.primary_gpu().map(|g| (g.vram_budget_bytes, g.vram_used_bytes, g.vram_bytes))?;
+    let cap = budget.filter(|b| *b > 0).unwrap_or(heap);
+    used.map(|u| cap.saturating_sub(u))
+}
+
+/// Below this much free VRAM the CUDA route is skipped; dense prefill stays on the fallback path.
+const VRAM_FLOOR_BYTES: u64 = 1 << 30;
+
 /// Chooses the prefill route for a model that was just loaded, and logs the choice.
 /// `gpu_loaded` tells whether a Vulkan GPU model is active. It only names the fallback.
 #[allow(dead_code)] // integration pending, see the NOT WIRED YET note above
@@ -724,6 +746,12 @@ pub fn plan_prefill(policy: CudaFirst, gpu_loaded: bool) -> PrefillPlan {
             PrefillRoute::Fallback,
             "disabled for this process after an earlier CUDA error".to_string(),
             "info",
+        )
+    } else if let Some(free) = free_vram_bytes().filter(|f| *f < VRAM_FLOOR_BYTES) {
+        (
+            PrefillRoute::Fallback,
+            format!("free VRAM {:.2} GB below 1 GB floor", free as f64 / 1e9),
+            "warn",
         )
     } else if !cuda::available() {
         let level = if policy == CudaFirst::On {
@@ -1447,7 +1475,13 @@ impl<'a> Job<'a> {
                     }
                 }
             }
-            None => self.phase = Phase::Mark,
+            None => {
+                // Prefill complete: if the route was CUDA, reset its per-prefill route tracking.
+                if engine.prefill.route == PrefillRoute::Cuda {
+                    crate::gpu::cuda_gemm_prefill_end();
+                }
+                self.phase = Phase::Mark;
+            }
         }
         Flow::Continue
     }

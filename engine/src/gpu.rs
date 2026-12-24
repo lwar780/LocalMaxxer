@@ -890,8 +890,98 @@ static CUDA_GEMM_PLAN: std::sync::LazyLock<crate::runtime::PrefillPlan> =
 static CUDA_GEMM_TRIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CUDA_GEMM_SKIPS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 // Device-resident Wᵀ (cols x rows), keyed by the weight's Vulkan device address. Uploaded once per
-// weight; the host transpose buffer is dropped right after upload. Cleared with the process only.
-static CUDA_GEMM_WT: std::sync::Mutex<Option<HashMap<u64, crate::cuda::DeviceWeight>>> = std::sync::Mutex::new(None);
+// weight and kept under `CUDA_WEIGHT_CAP`; least-recently-used weights are dropped (freeing their
+// VRAM) to make room. The host transpose buffer is dropped right after upload.
+static CUDA_GEMM_WT: std::sync::Mutex<Option<ByteLru<u64, crate::cuda::DeviceWeight>>> = std::sync::Mutex::new(None);
+// Byte budget for resident Wᵀ: half of the VRAM free at startup, leaving room for activations,
+// cuBLAS workspace and the Vulkan side. Zero when no GPU is probed, so every CUDA GEMM is skipped.
+static CUDA_WEIGHT_CAP: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    let cap = crate::hw::probe().primary_gpu().map_or(0, |g| weight_cache_cap(g.usable_vram_bytes(), g.vram_used_bytes));
+    crate::diaglog::log("info", CUDA_GEMM_SCOPE, format!("weight cache cap {} MiB", cap >> 20), crate::json::Json::Null);
+    cap
+});
+
+/// Weight-cache byte cap for a device with `usable` bytes, `used` of them already allocated.
+fn weight_cache_cap(usable: u64, used: Option<u64>) -> u64 {
+    usable.saturating_sub(used.unwrap_or(0)) / 2
+}
+
+/// Byte-capped LRU for device weights. Bookkeeping only: `make_room` returns the evicted keys and
+/// drops their values; dropping a `DeviceWeight` frees its device buffer.
+struct ByteLru<K, V> {
+    cap: u64,
+    used: u64,
+    clock: u64,
+    map: HashMap<K, LruEntry<V>>,
+}
+
+struct LruEntry<V> {
+    val: V,
+    bytes: u64,
+    stamp: u64,
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V> ByteLru<K, V> {
+    fn new(cap: u64) -> Self {
+        Self { cap, used: 0, clock: 0, map: HashMap::new() }
+    }
+
+    fn cap(&self) -> u64 {
+        self.cap
+    }
+
+    fn used(&self) -> u64 {
+        self.used
+    }
+
+    fn contains(&self, k: &K) -> bool {
+        self.map.contains_key(k)
+    }
+
+    /// Marks `k` as most recently used and returns its value.
+    fn get(&mut self, k: &K) -> Option<&V> {
+        self.clock += 1;
+        let stamp = self.clock;
+        self.map.get_mut(k).map(|e| {
+            e.stamp = stamp;
+            &e.val
+        })
+    }
+
+    fn remove(&mut self, k: &K) -> Option<V> {
+        let e = self.map.remove(k)?;
+        self.used -= e.bytes;
+        Some(e.val)
+    }
+
+    /// Evicts least-recently-used entries until `bytes` more fit under the cap. Returns the evicted
+    /// `(key, bytes)` pairs, oldest first. Errs with the cap, evicting nothing, when `bytes` alone exceeds it.
+    fn make_room(&mut self, bytes: u64) -> Result<Vec<(K, u64)>, u64> {
+        if bytes > self.cap {
+            return Err(self.cap);
+        }
+        let mut evicted = Vec::new();
+        while self.used + bytes > self.cap {
+            let Some(victim) = self.map.iter().min_by_key(|(_, e)| e.stamp).map(|(k, _)| *k) else {
+                break;
+            };
+            let e = self.map.remove(&victim).expect("victim is present");
+            self.used -= e.bytes;
+            evicted.push((victim, e.bytes));
+        }
+        Ok(evicted)
+    }
+
+    /// Inserts after a successful `make_room(bytes)`; replaces any existing entry for `k`.
+    fn insert(&mut self, k: K, val: V, bytes: u64) {
+        if let Some(old) = self.map.remove(&k) {
+            self.used -= old.bytes;
+        }
+        self.clock += 1;
+        self.used += bytes;
+        self.map.insert(k, LruEntry { val, bytes, stamp: self.clock });
+    }
+}
 // Last engine that ran a dense GEMM: 0 = none yet, 1 = Vulkan, 2 = CUDA. Used to log route switches.
 static CUDA_GEMM_ROUTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -937,17 +1027,44 @@ fn device_region(g: &Gpu, addr: u64, len: u64) -> Option<(vk::Buffer, u64)> {
     g.owned.iter().find(|b| addr >= b.addr && addr - b.addr + len <= b.size).map(|b| (b.buf, addr - b.addr))
 }
 
+/// Logs one debug line when `make_room` evicted resident weights.
+fn log_evictions(evicted: &[(u64, u64)], used: u64, cap: u64) {
+    if evicted.is_empty() {
+        return;
+    }
+    let freed: u64 = evicted.iter().map(|e| e.1).sum();
+    crate::diaglog::log(
+        "debug",
+        CUDA_GEMM_SCOPE,
+        format!("evicted {} weight(s), freed {} MiB", evicted.len(), freed >> 20),
+        crate::json::Json::obj()
+            .set("evicted", evicted.len())
+            .set("freed_bytes", freed)
+            .set("used_bytes", used)
+            .set("cap_bytes", cap),
+    );
+}
+
 /// Dense f32 `Y = X · Wᵀ` through `cuda::prefill_gemm_wt`. Wᵀ lives on the device and is uploaded
-/// once per weight. Drain points per call: X readback (one fenced submit inside `download_f32`)
+/// once per weight. Resident weights stay under `CUDA_WEIGHT_CAP` (LRU eviction, see `ByteLru`).
+/// Drain points per call: X readback (one fenced submit inside `download_f32`)
 /// and Y writeback (one fenced submit per staging chunk inside `upload`). The old explicit
 /// `submit_wait` before each readback was redundant with `begin()` and is gone.
 fn cuda_dense_mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize) -> Result<(), String> {
     let (rows, cols) = (w.rows, w.cols);
+    let need = (rows * cols * 4) as u64;
     let mut guard = CUDA_GEMM_WT.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = guard.get_or_insert_with(HashMap::new);
-    let stale = cache.get(&w.qs).map_or(true, |dw| dw.dims() != (rows, cols));
-    if stale {
-        let (wb, woff) = device_region(g, w.qs, (rows * cols * 4) as u64).ok_or("weight outside device memory")?;
+    let cache = guard.get_or_insert_with(|| ByteLru::new(*CUDA_WEIGHT_CAP));
+    if cache.get(&w.qs).is_some_and(|dw| dw.dims() != (rows, cols)) {
+        cache.remove(&w.qs);
+    }
+    if !cache.contains(&w.qs) {
+        // Make room before allocating, so the peak never holds the evicted and new weight together.
+        let evicted = cache
+            .make_room(need)
+            .map_err(|cap| format!("weight of {need} B exceeds cuda cache cap {cap} B"))?;
+        log_evictions(&evicted, cache.used(), cache.cap());
+        let (wb, woff) = device_region(g, w.qs, need).ok_or("weight outside device memory")?;
         let wr = g.download_f32(wb, woff, rows * cols)?;
         let mut wt = vec![0f32; rows * cols];
         for r in 0..rows {
@@ -956,9 +1073,9 @@ fn cuda_dense_mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize) -> Result
             }
         }
         let dw = crate::cuda::upload_weight_t(rows, cols, &wt).map_err(|e| e.to_string())?;
-        cache.insert(w.qs, dw);
+        cache.insert(w.qs, dw, need);
     }
-    let dw = &cache[&w.qs];
+    let dw = cache.get(&w.qs).ok_or("weight cache lost entry")?;
     let (xb, xoff) = device_region(g, x, (n * cols * 4) as u64).ok_or("activation outside device memory")?;
     let xh = g.download_f32(xb, xoff, n * cols)?;
     let mut yh = vec![0f32; n * rows];
@@ -983,6 +1100,11 @@ fn try_cuda_dense_mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_str
     }
     if w.rows == 0 || w.cols == 0 || (x_stride != 0 && x_stride != w.cols) {
         cuda_gemm_skip("shape does not match a dense GEMM", w, n);
+        return false;
+    }
+    let need = (w.rows * w.cols * 4) as u64;
+    if need > *CUDA_WEIGHT_CAP {
+        cuda_gemm_skip("weight exceeds cuda vram cap", w, n);
         return false;
     }
     match cuda_dense_mm(g, w, x, y, n) {

@@ -39,3 +39,38 @@ lmx-engine bench <model.gguf>   # load time, TTFT, decode tok/s, RSS
 1. Reproduce, grab `diag_logs` tail + stderr.
 2. Check `cuda_gemm` skip reasons (quantized/strided weights skip CUDA by design).
 3. A/B with `LMX_CUDA=off` vs `on` — see docs/BENCHMARKS.md; expect decode ≈ equal on Pascal (bandwidth-bound), prefill gains only.
+
+## 7. Pascal / 4GB notes
+
+These notes cover the GTX 1050 Ti (Pascal, sm_61, 4 GiB VRAM).
+
+**CUDA weight cache.** The CUDA dense-GEMM path uploads each dense f32 weight to device
+memory the first time it is used, keyed by the weight's Vulkan device address. The copy stays
+for the life of the process. The cache has no VRAM cap and no eviction in the current engine,
+so the cached weights add to the Vulkan model's VRAM use. If a CUDA allocation or GEMM fails,
+the route trips to Vulkan for the rest of the process (see section 5). Only the tuner budget
+knobs below limit VRAM use.
+
+**VRAM headroom.** `LM_VRAM_RESERVE_GIB` (or `--vram-reserve-gib=X`, range 0 to 16) holds back
+X GiB from the tuner's VRAM budget. The `low-vram` value of `LM_TUNE_PRESET` selects the
+low-memory preset. Use these before reducing the model.
+
+**Expected `cuda_gemm` logs on 1050 Ti.**
+- `info` `skip, using vulkan: weight is quantized or bf16, not dense f32`. Normal for quantized
+  GGUF weights such as the iq3xs `qwen4` variant. Each distinct skip reason is logged once per process.
+- `info` `skip, using vulkan: shape does not match a dense GEMM`. Normal for strided shapes.
+- `info` `route switch vulkan -> cuda` or `route switch cuda -> vulkan`. Logged when consecutive
+  dense GEMMs use different engines. Not a fault.
+- `error` `gemm ... failed, using vulkan`. Not expected. The CUDA route is disabled for the
+  rest of the process. The `cuda_prefill` scope then logs `disabled for this process after an earlier CUDA error`.
+- At startup, `cuda_prefill` logs `prefill route=cuda` (ready) or `prefill route=fallback` with the reason.
+
+**LMX_CUDA.** Keep the default `auto`. Use `off` for the Vulkan baseline in an A/B run. Use `on`
+only for debugging: when CUDA is unavailable, `on` logs an error where `auto` falls back silently.
+CUDA GEMMs need a build with `--features cuda` against the CUDA 12.9 toolkit (CUDA 13 dropped sm_61).
+Without that feature, every prefill route is `fallback`, whatever `LMX_CUDA` is set to.
+
+**LMX_MAX_BATCH.** The default is 2 and the value is clamped to 1 to 8. The startup log shows
+the effective `batch=` value. On 4 GiB, use `1` for single-stream runs and for A/B baselines, so
+that batch layout does not confound the route comparison. Raise it only after checking VRAM and
+RSS under real load.
