@@ -286,6 +286,9 @@ impl Gpu {
         if device_dead(index) {
             return Err(format!("GPU #{index} is marked DEAD earlier in this process (VK_ERROR_INITIALIZATION_FAILED is not retryable); skipping vkCreateDevice"));
         }
+        if device_dead(usize::MAX) {
+            return Err(format!("GPU #{index} skipped: a device-local OOM marked Vulkan residency DEAD earlier (WDDM budget unreliable)"));
+        }
         let vkc = Vk::new().map_err(|e| format!("instance step failed before GPU #{index} was selected (Vulkan instance/loader): {e}"))?;
         let devices = vkc.devices();
         let pd = *devices.get(index).ok_or_else(|| format!("GPU #{index} not found: the Vulkan instance enumerates {} physical device(s)", devices.len()))?;
@@ -510,6 +513,12 @@ impl Gpu {
             Ok(m) => m,
             Err(e) => {
                 unsafe { self.dev.destroy_buffer(buf, None) };
+                if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY && !host {
+                    // WDDM advertised free VRAM proved unreliable; a real device-local OOM
+                    // means this device cannot host residency. Mark dead, skip the ladder.
+                    mark_device_dead(usize::MAX);
+                    crate::diaglog::log("error", VK_ALLOC_SCOPE, format!("device-local OOM at {:.1} MiB while {} MiB reported in use; WDDM budget unreliable — device marked DEAD, no shrink-retry", size as f64 / 1048576.0, self.vram_used as f64 / 1048576.0), crate::json::Json::Null);
+                }
                 return Err(self.alloc_fail(kind, size, "vkAllocateMemory", Some(e), Some(ti), aligned));
             }
         };
