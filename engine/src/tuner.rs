@@ -20,11 +20,12 @@ const GIB: f64 = 1073741824.0;
 // ---------------------------------------------------------------------------
 
 /// Presets, in the order they are listed in help output.
-pub const PRESETS: &[&str] = &["balanced", "max-speed", "low-vram"];
+pub const PRESETS: &[&str] = &["balanced", "max-speed", "low-vram", "pascal-4gb"];
 
 /// (environment variable, knob key). CLI flags use the same key: `--threads=4`.
 pub const ENV_KNOBS: &[(&str, &str)] = &[
     ("LM_TUNE_PRESET", "preset"),
+    ("LMX_TUNE_PRESET", "preset"),
     ("LM_MAX_SPEED", "max-speed"),
     ("LM_THREADS", "threads"),
     ("LM_VRAM_RESERVE_GIB", "vram-reserve-gib"),
@@ -56,6 +57,9 @@ fn preset_knobs(name: &'static str) -> Knobs {
         // experts in VRAM (rest stream from RAM), and use 4 RAM threads so the
         // CPU side does not starve the GPU driver.
         "low-vram" => ("low-vram", false, Some(4), 1.0, 0.5),
+        // Pascal 4 GB alias: max-speed scheduling, every logical CPU thread for
+        // RAM streaming, and the engine's default expert cache (no GPU cap).
+        "pascal-4gb" => ("pascal-4gb", true, Some(logical_threads()), 0.0, 1.0),
         _ => ("balanced", false, None, 0.0, 1.0),
     };
     Knobs {
@@ -66,6 +70,34 @@ fn preset_knobs(name: &'static str) -> Knobs {
         gpu_expert_cap: cap,
         sources: Vec::new(),
     }
+}
+
+/// Logical CPU threads visible to the process (1 if unknown).
+fn logical_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+/// The preset this name is an alias of, if any. Alias presets reuse that preset's behaviour.
+pub fn preset_alias_of(name: &str) -> Option<&'static str> {
+    match name {
+        "pascal-4gb" => Some("max-speed"),
+        _ => None,
+    }
+}
+
+/// Active preset plus the effective thread and cache settings, for `check` reports.
+pub fn preset_json(k: &Knobs, b: &Budget) -> Json {
+    Json::obj()
+        .set("name", k.preset)
+        .set("alias_of", match preset_alias_of(k.preset) {
+            Some(a) => Json::from(a),
+            None => Json::Null,
+        })
+        .set("max_speed", k.max_speed)
+        .set("threads_requested", k.threads.map(|t| t as f64))
+        .set("threads_effective", if b.threads == 0 { None } else { Some(b.threads as f64) })
+        .set("gpu_expert_cap", k.gpu_expert_cap)
+        .set("vram_reserve_gib", k.vram_reserve_gib)
 }
 
 impl Default for Knobs {
@@ -210,6 +242,7 @@ pub fn knobs_help() -> String {
     s.push_str("  balanced   defaults\n");
     s.push_str("  max-speed  fastest fitting plan\n");
     s.push_str("  low-vram   reserve 1 GiB VRAM, cap experts in VRAM at 50%, 4 threads\n");
+    s.push_str("  pascal-4gb alias of max-speed: all logical threads, default expert cache (GPU cap 1.0). Also LMX_TUNE_PRESET=pascal-4gb\n");
     s
 }
 
@@ -837,6 +870,7 @@ pub fn check_report(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs) -> Js
         .set("benchmarked", bench.is_some())
         .set("budget", b.to_json())
         .set("decode_path", crate::gpu::decode_settings())
+        .set("active_preset", preset_json(k, &b))
         .set("models", models)
 }
 
@@ -857,12 +891,16 @@ pub fn check_text(hw: &HwReport, bench: Option<&BenchReport>, k: &Knobs) -> Stri
         b.pcie_gbs,
         if b.measured { "" } else { "  (not benchmarked: estimates)" }
     ));
+    let alias = preset_alias_of(k.preset).map(|a| format!(" (alias of {a})")).unwrap_or_default();
     s.push_str(&format!(
-        "  Knobs: preset={} max_speed={} threads={} gpu_expert_cap={:.2}\n",
+        "  Active preset: {}{} · max_speed={} · threads requested={} effective={} · GPU expert cap {:.2}{}\n",
         k.preset,
+        alias,
         k.max_speed,
+        k.threads.map(|t| t.to_string()).unwrap_or_else(|| "auto".into()),
         if b.threads == 0 { "auto".to_string() } else { b.threads.to_string() },
-        k.gpu_expert_cap
+        k.gpu_expert_cap,
+        if k.gpu_expert_cap >= 1.0 { " (no cap, default)" } else { "" }
     ));
     for m in catalog::models() {
         match best_plan(m, &b) {

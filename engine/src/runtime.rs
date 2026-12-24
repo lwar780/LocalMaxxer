@@ -2953,6 +2953,167 @@ pub fn parse_call(s: &str) -> Option<tokenizer::ToolCall> {
     (!name.is_empty()).then_some(tokenizer::ToolCall { name, args })
 }
 
+// ---------------------------------------------------------------------------
+// Max-speed decode: thread selection, RAM hot-expert LRU cache, 'speed' logging.
+// Everything here is inert unless max-speed is active, so default behavior is unchanged.
+// ---------------------------------------------------------------------------
+
+/// Default RAM budget for the hot-expert cache (MiB), overridable via `LMX_EXPERT_CACHE_MB`.
+pub const EXPERT_CACHE_MB_DEFAULT: usize = 3072;
+
+/// Max-speed is active when the tuner/gpu scheduler reports it, or when the `LMX_MAX_SPEED`
+/// alias is set to a truthy value (`1`, `true`, `yes`, `on`).
+pub fn speed_active() -> bool {
+    if crate::gpu::max_speed_active() {
+        return true;
+    }
+    std::env::var("LMX_MAX_SPEED")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+/// Decode thread count. Max-speed uses every logical CPU; otherwise the caller's compute-thread count.
+/// Logs the chosen count under scope `speed` when max-speed changes it.
+pub fn decode_threads(compute_threads: usize) -> usize {
+    if !speed_active() {
+        return compute_threads;
+    }
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(compute_threads);
+    let chosen = logical.max(compute_threads).max(1);
+    diaglog::log("info", "speed", format!("decode threads: {chosen} (logical CPUs {logical}, compute threads {compute_threads})"), Json::Null);
+    chosen
+}
+
+/// Creates the hot-expert cache when max-speed is active; `None` otherwise (no behavior change).
+pub fn expert_cache_from_env() -> Option<ExpertRamCache> {
+    if !speed_active() {
+        return None;
+    }
+    let mb = std::env::var("LMX_EXPERT_CACHE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(EXPERT_CACHE_MB_DEFAULT);
+    Some(ExpertRamCache::new(mb.saturating_mul(1 << 20)))
+}
+
+/// Bounded RAM LRU of expert weight blobs keyed by (layer, expert).
+/// Eviction removes the least-recently-used entry until the new entry fits. Entries larger than
+/// the whole budget are passed through uncached. Recency is a monotonic tick; eviction scans for the
+/// minimum, which is cheap for the few hundred experts a decode touches.
+pub struct ExpertRamCache {
+    cap_bytes: usize,
+    used_bytes: usize,
+    tick: u64,
+    map: std::collections::HashMap<(u32, u32), (u64, Arc<[u8]>)>,
+    hits: u64,
+    misses: u64,
+}
+
+impl ExpertRamCache {
+    pub fn new(cap_bytes: usize) -> Self {
+        Self { cap_bytes, used_bytes: 0, tick: 0, map: Default::default(), hits: 0, misses: 0 }
+    }
+
+    /// Returns the cached blob for `key`, or runs `load`, caches its result, and returns it.
+    pub fn get_or_load<F>(&mut self, key: (u32, u32), load: F) -> Result<Arc<[u8]>, String>
+    where
+        F: FnOnce() -> Result<Arc<[u8]>, String>,
+    {
+        self.tick += 1;
+        if let Some((t, blob)) = self.map.get_mut(&key) {
+            *t = self.tick;
+            self.hits += 1;
+            return Ok(blob.clone());
+        }
+        self.misses += 1;
+        let blob = load()?;
+        let size = blob.len();
+        if size > self.cap_bytes {
+            return Ok(blob);
+        }
+        while self.used_bytes + size > self.cap_bytes {
+            let Some(victim) = self.map.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| *k) else { break };
+            if let Some((_, old)) = self.map.remove(&victim) {
+                self.used_bytes -= old.len();
+            }
+        }
+        self.used_bytes += size;
+        self.map.insert(key, (self.tick, blob.clone()));
+        Ok(blob)
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    /// Returns (hits, misses) since the last call and resets the per-decode counters.
+    /// Logs the hit rate under scope `speed`. Call once at the end of each decode.
+    pub fn take_decode_stats(&mut self) -> (u64, u64) {
+        let (h, m) = (self.hits, self.misses);
+        self.hits = 0;
+        self.misses = 0;
+        let total = h + m;
+        let rate = if total == 0 { 0.0 } else { h as f64 / total as f64 };
+        diaglog::log(
+            "info",
+            "speed",
+            format!("expert cache: hits {h} misses {m} hit-rate {:.1}% resident {} MiB", rate * 100.0, self.used_bytes >> 20),
+            Json::Null,
+        );
+        (h, m)
+    }
+}
+
+#[cfg(test)]
+mod expert_cache_tests {
+    use super::*;
+
+    fn blob(n: usize) -> Arc<[u8]> {
+        vec![0u8; n].into()
+    }
+
+    #[test]
+    fn hit_skips_load_and_lru_evicts_oldest() {
+        let mut c = ExpertRamCache::new(300);
+        let mut loads = 0;
+        for k in [(0, 0), (0, 1), (0, 2)] {
+            c.get_or_load(k, || {
+                loads += 1;
+                Ok(blob(100))
+            })
+            .unwrap();
+        }
+        // (0,0) is oldest; touching it makes (0,1) the LRU victim.
+        c.get_or_load((0, 0), || panic!("should hit")).unwrap();
+        c.get_or_load((0, 3), || {
+            loads += 1;
+            Ok(blob(100))
+        })
+        .unwrap();
+        assert_eq!(loads, 4);
+        assert_eq!(c.len(), 3);
+        assert!(c.used_bytes() <= 300);
+        let (h, m) = c.take_decode_stats();
+        assert_eq!((h, m), (1, 4));
+        assert_eq!(c.take_decode_stats(), (0, 0));
+    }
+
+    #[test]
+    fn oversize_blob_is_not_cached() {
+        let mut c = ExpertRamCache::new(10);
+        c.get_or_load((1, 1), || Ok(blob(100))).unwrap();
+        assert!(c.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod offload_mode_tests {
     use super::*;

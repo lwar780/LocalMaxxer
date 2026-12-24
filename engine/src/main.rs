@@ -629,7 +629,7 @@ fn serve(parent_pid: Option<u32>) {
     if let Some(pid) = parent_pid {
         spawn_parent_watch(pid);
     }
-    pool::init(compute_threads());
+    pool::init(runtime::decode_threads(compute_threads()));
     ipc::send(&hello());
     let state: Shared = Arc::new(Mutex::new(State::default()));
     spawn_idle_watch(Arc::clone(&state));

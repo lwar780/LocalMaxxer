@@ -1337,6 +1337,7 @@ impl Model {
             ssm: (0..n).map(|_| None).collect(),
             kc: (0..n).map(|_| None).collect(),
             vc: (0..n).map(|_| None).collect(),
+            cuda: CudaGemmState::default(),
         }
     }
 }
@@ -1350,6 +1351,106 @@ pub struct Session {
     ssm: Vec<Option<Vec<f32>>>,
     kc: Vec<Option<Vec<f32>>>,
     vc: Vec<Option<Vec<f32>>>,
+    cuda: CudaGemmState,
+}
+
+// ---- CUDA dense prefill GEMM hook (diaglog scope `cuda_model`) ---------------------------------
+//
+// Eligible: a dense F32 weight with a `PrefillRoute::Cuda` plan. The GEMM is
+// `Y[m x rows] = X[m x cols] * W^T`, run as `cuda::prefill_gemm(m, rows, cols, X, Wt)` with `Wt`
+// the transposed weight (built per call). Any CUDA error switches this session to the CPU kernel
+// for good. Quantized weights and other shapes stay on the CPU, logged at most a few times per
+// session. `Model::forward` (decode) never calls this.
+
+const CUDA_MODEL_SCOPE: &str = "cuda_model";
+const CUDA_MODEL_SKIP_LOG_CAP: u32 = 3;
+const GGML_TYPE_F32: u32 = 0;
+
+/// Per-session CUDA state. `off` is sticky once a CUDA call fails.
+#[derive(Default)]
+pub struct CudaGemmState {
+    off: bool,
+    skips: u32,
+}
+
+/// Why a dense GEMM cannot go to CUDA, or `None` when it is eligible.
+fn cuda_gemm_skip_reason(ty: u32, m: usize, rows: usize, cols: usize) -> Option<&'static str> {
+    if ty != GGML_TYPE_F32 {
+        return Some("weight is not dense f32");
+    }
+    if m == 0 || rows == 0 || cols == 0 {
+        return Some("empty shape");
+    }
+    None
+}
+
+impl Model {
+    fn mm_cpu(&self, w: &W, xs: &[f32], m: usize) -> Vec<f32> {
+        let k = w.cols;
+        let mut out = Vec::with_capacity(m * w.rows);
+        for t in 0..m {
+            out.extend(self.mv(w, &xs[t * k..(t + 1) * k]));
+        }
+        out
+    }
+
+    /// `m` token rows (`xs` is `m x w.cols`, row-major) against weight `w`, giving `m x w.rows`.
+    /// CUDA only when `plan` routes to CUDA and the session has not tripped. Otherwise, or on any
+    /// CUDA failure, the CPU kernel computes the same result.
+    #[allow(dead_code)] // wired once a batched prefill layer calls it; see report
+    pub fn dense_prefill_mm(&self, s: &mut Session, plan: &crate::runtime::PrefillPlan, w: &W, xs: &[f32], m: usize) -> Vec<f32> {
+        use crate::json::Json;
+        if plan.route != crate::runtime::PrefillRoute::Cuda || s.cuda.off {
+            return self.mm_cpu(w, xs, m);
+        }
+        let (rows, cols) = (w.rows, w.cols);
+        if let Some(reason) = cuda_gemm_skip_reason(w.ty, m, rows, cols) {
+            if s.cuda.skips < CUDA_MODEL_SKIP_LOG_CAP {
+                s.cuda.skips += 1;
+                crate::diaglog::log(
+                    "info",
+                    CUDA_MODEL_SCOPE,
+                    format!("skip {m}x{rows}x{cols}: {reason}, cpu"),
+                    Json::obj().set("m", m).set("rows", rows).set("cols", cols).set("ty", w.ty as usize),
+                );
+            }
+            return self.mm_cpu(w, xs, m);
+        }
+        // Wt[k x n] with k = cols, n = rows: Wt[c * rows + r] = W[r][c].
+        let mut wt = vec![0f32; rows * cols];
+        for r in 0..rows {
+            for (c, v) in w.row(r).chunks_exact(4).enumerate() {
+                wt[c * rows + r] = f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+            }
+        }
+        let mut c = vec![0f32; m * rows];
+        match crate::cuda::prefill_gemm(m, rows, cols, 1.0, &xs[..m * cols], &wt, 0.0, &mut c) {
+            Ok(()) => c,
+            Err(e) => {
+                s.cuda.off = true;
+                crate::diaglog::log(
+                    "error",
+                    CUDA_MODEL_SCOPE,
+                    format!("gemm {m}x{rows}x{cols} failed, session on cpu: {e}"),
+                    Json::obj().set("m", m).set("rows", rows).set("cols", cols).set("error", e.to_string()),
+                );
+                self.mm_cpu(w, xs, m)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cuda_gemm_tests {
+    use super::*;
+
+    #[test]
+    fn shape_match_accepts_dense_f32_only() {
+        assert_eq!(cuda_gemm_skip_reason(GGML_TYPE_F32, 4, 8, 16), None);
+        assert!(cuda_gemm_skip_reason(12, 4, 8, 16).is_some());
+        assert!(cuda_gemm_skip_reason(GGML_TYPE_F32, 0, 8, 16).is_some());
+        assert!(cuda_gemm_skip_reason(GGML_TYPE_F32, 4, 0, 16).is_some());
+    }
 }
 
 fn rms_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {

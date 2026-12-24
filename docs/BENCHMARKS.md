@@ -259,3 +259,74 @@ bench_ab verdict:      <info | warn>
 Notes:                 <unexplained switches, VRAM or RSS observations>
 ```
 
+
+## CPU-path speed A/B (pascal-4gb tier)
+
+Goal: measure how RAM-streaming thread count and the expert cache move decode tok/s on the
+Pascal 4 GB box when the model does not fit in VRAM or RAM. Target case: a 39 GB MoE model on
+16 GB RAM, where expert weights stream from SSD and the CPU path is the bottleneck.
+
+### Knobs under test
+
+| Knob | CLI | Env | Notes |
+|------|-----|-----|-------|
+| Preset | `--preset=pascal-4gb` | `LMX_TUNE_PRESET=pascal-4gb` (or `LM_TUNE_PRESET`) | Alias of `max-speed`, threads = all logical CPUs, GPU expert cap 1.0 |
+| RAM threads | `--threads=N` | `LM_THREADS=N` | Capped at the benchmarked thread count when a benchmark exists |
+| Expert cache | `--gpu-expert-cap=F` | `LM_GPU_EXPERT_CAP=F` | Fraction of experts allowed in VRAM (0.05..1.0). 1.0 = default |
+| Max speed | `--max-speed=1` | `LM_MAX_SPEED=1` | Implied by the pascal-4gb preset |
+
+Note: there is no `LMX_EXPERT_CACHE_MB` knob in the engine. The expert cache is sized by the
+GPU expert cap (`gpu-expert-cap`) and by the runtime VRAM ladder. On a CPU-only run the cap
+has no effect, so for the CPU path only the thread count is a real variable today.
+
+### Procedure
+
+1. Run `check` with the baseline and confirm the report shows the active preset:
+   `LocalMaxxer check --preset=balanced` and read `Active preset:` and `active_preset` in JSON.
+2. Pin the machine: close heavy apps, plug in power, note free RAM and swap.
+3. Baseline (balanced, auto threads): run the same fixed prompt and token count three times.
+   Record the median decode tok/s.
+4. Thread sweep: for N in {physical cores, logical cores}, run `--threads=N` three times each.
+   Check `threads effective` in `check` output so the cap is visible.
+5. Preset run: `LMX_TUNE_PRESET=pascal-4gb`, three runs. Confirm `alias of max-speed` in output.
+6. Expert cache sweep (only when the GPU path is active): `LM_GPU_EXPERT_CAP` at 1.0, 0.5, 0.25,
+   three runs each. Note any retry lines about "smaller expert cache" in diaglog.
+7. Compare with `compare_reports` / `bench_ab`; a decode drop beyond the regression threshold is a warn.
+
+### Expected tok/s movement (hypotheses, to be measured)
+
+These are predictions to check, not measured results.
+
+- Threads: moving from a low count (for example 4) to all logical threads should raise decode
+  tok/s on the RAM-streaming share, but gains flatten once SSD reads dominate. Expect a
+  single-digit to low-double-digit percent change, with diminishing returns past physical cores.
+- Expert cache at 39 GB on 16 GB RAM: most experts must stream from SSD (tuner assumes about
+  1.5 GB/s). Expect the cache change to move tok/s by a small amount, and to show as a cache
+  hit-rate change in diaglog before it shows in tok/s.
+- Any movement larger than about 20% either way is unexpected for this box. Re-run and check
+  thermals and swap before recording it.
+
+### Recording template
+
+```
+Date:                  <YYYY-MM-DD>
+Box:                   Pascal GTX 1050 Ti 4 GB, <CPU model>, <physical>/<logical> cores, <RAM> GB
+Model:                 <model id>, <size> GB, <quant>
+Preset:                <balanced | pascal-4gb | max-speed>
+Threads requested:     <auto | N>
+Threads effective:     <N from check>
+GPU expert cap:        <F>
+Prompt / tokens:       <prompt id>, <n tokens>
+
+Run          Decode tok/s    Prefill tok/s    RSS GB    Notes
+baseline     <a> <b> <c>     <...>            <...>     <...>
+threads=N    <a> <b> <c>     <...>            <...>     <...>
+pascal-4gb   <a> <b> <c>     <...>            <...>     <...>
+cap=F        <a> <b> <c>     <...>            <...>     <...>
+
+Median decode delta vs baseline:  <+/- %>
+Hit rate (diaglog, if cached):    <%>
+Diaglog scopes captured:          tuner.check, speed, bench_ab
+Verdict:                          <info | warn>
+Notes:                            <swap, thermals, retries>
+```
