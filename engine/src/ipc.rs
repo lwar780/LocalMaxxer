@@ -38,7 +38,12 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Json>> {
 }
 
 pub fn log(level: &str, msg: impl AsRef<str>) {
-    eprintln!("[{level}] {}", msg.as_ref());
+    crate::diaglog::log(level, "engine", msg, Json::Null);
+}
+
+/// `diag_logs` reply: the most recent `n` engine diagnostic entries, oldest first.
+pub fn diag_logs(n: usize) -> Json {
+    Json::obj().set("type", "diag_logs").set("logs", crate::diaglog::tail(n))
 }
 
 /// `gpu_status` reply: compute-queue activity, VRAM use, and model swap counters.

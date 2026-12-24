@@ -34,8 +34,11 @@
 //! Vulkan path.
 //!
 //! # Integration
-//! Nothing calls this module yet. The owner of `main.rs` adds `mod cuda;`.
-#![allow(dead_code)] // no callers until the runtime is wired
+//! `runtime.rs` is the only caller. At model load it runs a 3x5x4 probe through
+//! [`prefill_gemm`] against a CPU reference (`cuda_probe`), and `prefill_gemm_first` routes
+//! dense GEMMs here with the Vulkan path as fallback. No dense GEMM is routed yet: the
+//! prefill matmuls live in `gmodel.rs`/`gpu.rs` on device buffers. `main.rs` declares `mod cuda;`.
+#![allow(dead_code)] // PrefillGemm::ordinal and TOOLKIT_TARGET have no callers yet
 
 use std::fmt;
 

@@ -1,6 +1,7 @@
 mod catalog;
 mod cuda;
 mod desktop;
+mod diaglog;
 mod turbo;
 mod turbodata;
 mod trainer;
@@ -208,6 +209,11 @@ fn handle(msg: Json, state: &Shared) {
             let gpu = st.hw.as_ref().and_then(|h| h.primary_gpu());
             let gs = hw::gpu::status(gpu);
             ipc::send(&ipc::gpu_status(&gs).set("id", id.as_deref()));
+        }
+
+        "diag_logs" => {
+            let n = msg.num_of("n").map(|v| v as usize).unwrap_or(200).min(diaglog::CAPACITY);
+            ipc::send(&ipc::diag_logs(n).set("id", id.as_deref()));
         }
 
         "probe" => {

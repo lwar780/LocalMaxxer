@@ -1,6 +1,8 @@
 use crate::gguf;
 use crate::gmodel::{GSession, GpuModel};
 use crate::ipc;
+use crate::cuda;
+use crate::diaglog;
 use crate::json::Json;
 use crate::model;
 use crate::tokenizer::{self, ChatMessage, Effort, StreamDecoder};
@@ -17,6 +19,10 @@ pub struct Engine {
     usage_path: PathBuf,
     pub turbo: bool,
     pub seq_cap: usize,
+    /// CUDA-first prefill route for this load. Read once a dense GEMM hook exists (see the
+    /// NOT WIRED YET note near `plan_prefill`).
+    #[allow(dead_code)]
+    pub prefill: PrefillPlan,
 }
 
 fn read_usage(path: &Path, n_layer: usize, n_expert: usize) -> Option<Vec<f32>> {
@@ -459,9 +465,335 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
     };
     let seq_cap = gpu.as_ref().map(|st| st.model.bank_count()).unwrap_or_else(max_batch);
     ipc::log("info", format!("continuous batching: up to {seq_cap} sequence(s) at once"));
-    Ok((Engine { model, gpu: std::sync::Mutex::new(gpu), tok, usage_path, turbo: active, seq_cap }, used))
+    let prefill = plan_prefill(CudaFirst::from_env(), gpu.is_some());
+    Ok((Engine { model, gpu: std::sync::Mutex::new(gpu), tok, usage_path, turbo: active, seq_cap, prefill }, used))
 }
 
+// ---- CUDA-first dense prefill GEMM ------------------------------------------------------
+//
+// Every diaglog line in this section uses scope `cuda_prefill`.
+// `LMX_CUDA` picks the policy. `auto` (default) tries CUDA when `cuda::available()`. `on` does
+// the same, but logs at error level when CUDA cannot be used. `off` never tries CUDA. Every
+// policy degrades to the existing path (Vulkan when a GPU model is loaded, otherwise CPU).
+// Nothing here fails a request. Without the `cuda` cargo feature, planning is silent and the
+// route is always the fallback, so the default build behaves as before.
+//
+// NOT WIRED YET: no dense GEMM calls `prefill_gemm_first`. The prefill matmuls run inside
+// `GpuModel::forward_batch` (gmodel.rs, Vulkan, device-resident buffers), and `cuda::prefill_gemm`
+// takes host slices. Wiring needs a GEMM-level hook in gmodel.rs/gpu.rs, which this section does
+// not touch. Only the plan, the load-time probe, and the dispatcher exist.
+
+const CUDA_SCOPE: &str = "cuda_prefill";
+
+/// `LMX_CUDA` policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CudaFirst {
+    Off,
+    On,
+    Auto,
+}
+
+impl CudaFirst {
+    /// Parses an `LMX_CUDA` value. Unset, empty and `auto` give `Auto`. Any other unknown value
+    /// is returned as `Err` with its trimmed text.
+    pub fn parse(raw: Option<&str>) -> Result<CudaFirst, String> {
+        let s = raw.unwrap_or("").trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+            Ok(CudaFirst::Auto)
+        } else if s.eq_ignore_ascii_case("on") {
+            Ok(CudaFirst::On)
+        } else if s.eq_ignore_ascii_case("off") {
+            Ok(CudaFirst::Off)
+        } else {
+            Err(s.to_string())
+        }
+    }
+
+    /// Reads `LMX_CUDA`. An unknown value is logged and treated as `auto`.
+    pub fn from_env() -> CudaFirst {
+        let raw = std::env::var("LMX_CUDA").ok();
+        CudaFirst::parse(raw.as_deref()).unwrap_or_else(|bad| {
+            diaglog::log(
+                "error",
+                CUDA_SCOPE,
+                format!("LMX_CUDA={bad:?} is not off, on or auto; using auto"),
+                Json::Null,
+            );
+            CudaFirst::Auto
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CudaFirst::Off => "off",
+            CudaFirst::On => "on",
+            CudaFirst::Auto => "auto",
+        }
+    }
+}
+
+/// Where dense prefill GEMMs run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillRoute {
+    Cuda,
+    /// The existing path: Vulkan when a GPU model is loaded, otherwise CPU.
+    Fallback,
+}
+
+impl PrefillRoute {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PrefillRoute::Cuda => "cuda",
+            PrefillRoute::Fallback => "fallback",
+        }
+    }
+}
+
+/// The route chosen for one loaded model. Stored on `Engine`.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // policy and reason are read once a dense GEMM hook exists
+pub struct PrefillPlan {
+    pub route: PrefillRoute,
+    pub policy: CudaFirst,
+    /// Name of the existing path that serves `Fallback`: "vulkan" or "cpu".
+    pub fallback: &'static str,
+    /// Why this route was chosen. Same text as the diaglog line.
+    pub reason: String,
+}
+
+/// Set by the first failing CUDA call in this process. Later calls go straight to the fallback,
+/// so a broken driver logs once instead of once per matmul.
+static CUDA_TRIPPED: AtomicBool = AtomicBool::new(false);
+
+/// Chooses the prefill route for a model that was just loaded, and logs the choice.
+/// `gpu_loaded` tells whether a Vulkan GPU model is active. It only names the fallback.
+#[allow(dead_code)] // integration pending, see the NOT WIRED YET note above
+pub fn plan_prefill(policy: CudaFirst, gpu_loaded: bool) -> PrefillPlan {
+    let fallback = if gpu_loaded { "vulkan" } else { "cpu" };
+    if !cfg!(feature = "cuda") {
+        // Default build: nothing to decide and nothing to log.
+        return PrefillPlan {
+            route: PrefillRoute::Fallback,
+            policy,
+            fallback,
+            reason: "cuda feature not compiled in".to_string(),
+        };
+    }
+    let (route, reason, level) = if policy == CudaFirst::Off {
+        (PrefillRoute::Fallback, "LMX_CUDA=off".to_string(), "info")
+    } else if CUDA_TRIPPED.load(Ordering::Relaxed) {
+        (
+            PrefillRoute::Fallback,
+            "disabled for this process after an earlier CUDA error".to_string(),
+            "info",
+        )
+    } else if !cuda::available() {
+        let level = if policy == CudaFirst::On {
+            "error"
+        } else {
+            "info"
+        };
+        (
+            PrefillRoute::Fallback,
+            "no usable CUDA device or cuBLAS on this host".to_string(),
+            level,
+        )
+    } else {
+        match cuda_probe() {
+            Ok(()) => (
+                PrefillRoute::Cuda,
+                format!("CUDA device ready, LMX_CUDA={}", policy.as_str()),
+                "info",
+            ),
+            Err(e) => (
+                PrefillRoute::Fallback,
+                format!("CUDA probe failed: {e}"),
+                "error",
+            ),
+        }
+    };
+    diaglog::log(
+        level,
+        CUDA_SCOPE,
+        format!(
+            "prefill route={} fallback={}: {reason}",
+            route.as_str(),
+            fallback
+        ),
+        Json::obj()
+            .set("policy", policy.as_str())
+            .set("route", route.as_str())
+            .set("fallback", fallback),
+    );
+    PrefillPlan {
+        route,
+        policy,
+        fallback,
+        reason,
+    }
+}
+
+/// One 3x5x4 GEMM on the device, checked against a CPU reference. This proves the device, the
+/// cuBLAS handle and the row-major layout work before the route is trusted. Returns the exact error text.
+fn cuda_probe() -> Result<(), String> {
+    let (m, n, k) = (3usize, 5usize, 4usize);
+    let (alpha, beta) = (1.5f32, 0.5f32);
+    let a: Vec<f32> = (0..m * k).map(|i| i as f32 * 0.25 - 1.0).collect();
+    let b: Vec<f32> = (0..k * n).map(|i| (i % 7) as f32 * 0.5 - 1.5).collect();
+    let c0 = vec![0.25f32; m * n];
+    let mut got = c0.clone();
+    cuda::prefill_gemm(m, n, k, alpha, &a, &b, beta, &mut got).map_err(|e| e.to_string())?;
+    for i in 0..m {
+        for j in 0..n {
+            let dot: f32 = (0..k).map(|p| a[i * k + p] * b[p * n + j]).sum();
+            let want = alpha * dot + beta * c0[i * n + j];
+            let have = got[i * n + j];
+            if (have - want).abs() > 1e-3 * (1.0 + want.abs()) {
+                return Err(format!(
+                    "result mismatch at [{i},{j}]: device {have}, cpu {want}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Dense prefill GEMM, CUDA first, with the contract of `cuda::prefill_gemm`: row-major
+/// `C = alpha * A * B + beta * C`. `fallback` must compute the same result into `c` through the
+/// existing path. It runs when the plan routes to `Fallback`, or when this CUDA call fails. A failed
+/// CUDA call leaves `c` untouched. Every CUDA failure is logged with its exact error, and CUDA stays
+/// disabled for the rest of the process. Only the fallback's error is ever returned.
+#[allow(clippy::too_many_arguments, dead_code)] // integration pending, see the NOT WIRED YET note above
+pub fn prefill_gemm_first(
+    plan: &PrefillPlan,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: &[f32],
+    b: &[f32],
+    beta: f32,
+    c: &mut [f32],
+    fallback: impl FnOnce(&mut [f32]) -> Result<(), String>,
+) -> Result<(), String> {
+    if plan.route == PrefillRoute::Cuda && !CUDA_TRIPPED.load(Ordering::Relaxed) {
+        match cuda::prefill_gemm(m, n, k, alpha, a, b, beta, c) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                CUDA_TRIPPED.store(true, Ordering::Relaxed);
+                diaglog::log(
+                    "error",
+                    CUDA_SCOPE,
+                    format!("gemm {m}x{n}x{k} failed, using {}: {e}", plan.fallback),
+                    Json::obj()
+                        .set("m", m)
+                        .set("n", n)
+                        .set("k", k)
+                        .set("error", e.to_string())
+                        .set("fallback", plan.fallback),
+                );
+            }
+        }
+    }
+    fallback(c)
+}
+
+#[cfg(test)]
+mod cuda_prefill_tests {
+    use super::*;
+
+    fn plan(route: PrefillRoute) -> PrefillPlan {
+        PrefillPlan {
+            route,
+            policy: CudaFirst::Auto,
+            fallback: "cpu",
+            reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn lmx_cuda_values_parse() {
+        assert_eq!(CudaFirst::parse(None), Ok(CudaFirst::Auto));
+        assert_eq!(CudaFirst::parse(Some("")), Ok(CudaFirst::Auto));
+        assert_eq!(CudaFirst::parse(Some(" Auto ")), Ok(CudaFirst::Auto));
+        assert_eq!(CudaFirst::parse(Some("ON")), Ok(CudaFirst::On));
+        assert_eq!(CudaFirst::parse(Some("off")), Ok(CudaFirst::Off));
+        assert_eq!(CudaFirst::parse(Some("maybe")), Err("maybe".to_string()));
+    }
+
+    #[test]
+    fn fallback_route_runs_fallback_and_returns_its_error() {
+        let (a, b) = ([1.0f32, 2.0], [3.0f32, 4.0]);
+        let mut c = [0.0f32];
+        prefill_gemm_first(
+            &plan(PrefillRoute::Fallback),
+            1,
+            1,
+            2,
+            1.0,
+            &a,
+            &b,
+            0.0,
+            &mut c,
+            |c| {
+                c[0] = 11.0;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(c[0], 11.0);
+        let err = prefill_gemm_first(
+            &plan(PrefillRoute::Fallback),
+            1,
+            1,
+            2,
+            1.0,
+            &a,
+            &b,
+            0.0,
+            &mut c,
+            |_| Err("boom".to_string()),
+        );
+        assert_eq!(err, Err("boom".to_string()));
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn default_build_plans_fallback_silently() {
+        for policy in [CudaFirst::Off, CudaFirst::On, CudaFirst::Auto] {
+            let p = plan_prefill(policy, true);
+            assert_eq!(p.route, PrefillRoute::Fallback);
+            assert_eq!(p.fallback, "vulkan");
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn cuda_failure_falls_back_without_touching_c() {
+        // The feature-off stub always fails, which exercises the failure path. The stub also
+        // leaves c alone, so the fallback sees the original values.
+        let (a, b) = ([1.0f32, 2.0], [3.0f32, 4.0]);
+        let mut c = [5.0f32];
+        prefill_gemm_first(
+            &plan(PrefillRoute::Cuda),
+            1,
+            1,
+            2,
+            1.0,
+            &a,
+            &b,
+            1.0,
+            &mut c,
+            |c| {
+                c[0] += 11.0;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(c[0], 16.0);
+        assert!(CUDA_TRIPPED.load(Ordering::Relaxed));
+    }
+}
 pub const PREFILL_SWAPS_PER_TOKEN: usize = 4;
 const LFM_QUICK_THINK: usize = 160;
 
@@ -964,6 +1296,10 @@ impl<'a> Job<'a> {
         }
         match self.pre.pop_front() {
             Some(Pre::Chunk(a, b)) => {
+                // CUDA-first integration point, NOT WIRED: this chunk runs the Vulkan forward
+                // (gmodel.rs forward_batch). Dense GEMMs should go through `prefill_gemm_first`
+                // with `engine.prefill` once gmodel.rs exposes a GEMM-level hook. Skipped: the
+                // per-GEMM CUDA route (see `plan_prefill`). Scope: `cuda_prefill`.
                 run(gpu, &engine.model, &mut self.cpu, &self.ids[a..b], false, PREFILL_SWAPS_PER_TOKEN * (b - a));
             }
             Some(Pre::Base) => {
