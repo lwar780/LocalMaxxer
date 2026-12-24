@@ -34,6 +34,27 @@ pub struct GSession {
     h2: u32,
 }
 
+/// Device handles one sequence owns. The kernels only read the handles installed in `GpuModel`
+/// (conv, ssm, kc, vc, kblk, ikpart, ple_hist, state_bytes, snap_bufs, base_bufs, kv_slot,
+/// kv_pages, ck). `GpuModel::activate` swaps the installed handles with a bank's, so switching
+/// the sequence that owns the GPU costs no device copies. KV page contents live in the shared
+/// slot pool; a bank only records which pool slots hold its pages.
+struct SeqBank {
+    conv: Vec<Option<B>>,
+    ssm: Vec<Option<B>>,
+    kc: Vec<Option<B>>,
+    vc: Vec<Option<B>>,
+    kblk: Vec<Option<B>>,
+    ikpart: Vec<Option<B>>,
+    ple_hist: B,
+    state_bytes: Vec<(vk::Buffer, u64)>,
+    snap_bufs: Vec<vk::Buffer>,
+    base_bufs: Vec<vk::Buffer>,
+    kv_slot: Vec<Vec<usize>>,
+    kv_pages: usize,
+    ck: HashMap<u64, (B, vk::Buffer, u64)>,
+}
+
 #[derive(Clone, Copy)]
 struct Dims {
     h: usize,
@@ -151,6 +172,10 @@ pub struct GpuModel {
     tap_buf: Option<B>,
     tap_rb: Option<(u64, vk::Buffer, *mut u8)>,
     pub head_all: bool,
+    /// Device state of every sequence bank. The entry for the installed bank is `None`; its
+    /// buffers are the fields above (see `activate` and `SeqBank`).
+    seq_banks: Vec<Option<SeqBank>>,
+    cur_bank: usize,
 }
 
 struct RawPtr(*mut u8);
@@ -193,6 +218,130 @@ unsafe impl Sync for GpuModel {}
 
 fn groups(n: usize, per: usize) -> u32 {
     n.div_ceil(per) as u32
+}
+/// Allocates the device buffers one sequence owns: recurrent state (conv/ssm and the PLE history)
+/// with its snapshot and base copies, the KV page tables and block index keys of each attention
+/// layer, and the MLA cache. MLA models run with one bank only, because their cache is not banked.
+fn alloc_seq_bank(g: &mut Gpu, c: &crate::model::Config, dm: Dims, max_t: usize, sc_taps: usize, max_pages: usize, nblk: usize, ihd: usize, mtp: bool) -> Result<(SeqBank, Vec<Option<B>>), String> {
+    let mut state_bytes = Vec::new();
+    let mut conv = Vec::new();
+    let mut ssm = Vec::new();
+    let mut kc = Vec::new();
+    let mut vc = Vec::new();
+    let mut kblk = Vec::new();
+    let mut ikpart = Vec::new();
+    let mut mla_cache: Vec<Option<B>> = Vec::new();
+    for l in 0..c.n_layer {
+        if let Some((kvr, _, _)) = c.mla {
+            let (a, b) = g.buffer((max_t * (kvr + c.rope_dims) * 2) as u64)?;
+            mla_cache.push(Some(B { a, b }));
+            conv.push(None);
+            ssm.push(None);
+            kc.push(None);
+            vc.push(None);
+            kblk.push(None);
+            ikpart.push(None);
+            continue;
+        }
+        mla_cache.push(None);
+        if c.full_attn[l] {
+            conv.push(None);
+            ssm.push(None);
+            let (ka, kb) = g.buffer((max_pages * 8) as u64)?;
+            let (va, vb) = g.buffer((max_pages * 8) as u64)?;
+            kc.push(Some(B { a: ka, b: kb }));
+            vc.push(Some(B { a: va, b: vb }));
+            let (ba, bb) = g.buffer((nblk * ihd * 2) as u64)?;
+            kblk.push(Some(B { a: ba, b: bb }));
+            let ps = (4 * ihd * 4) as u64;
+            let (pa, pb) = g.buffer(ps)?;
+            state_bytes.push((pb, ps));
+            ikpart.push(Some(B { a: pa, b: pb }));
+        } else {
+            kblk.push(None);
+            ikpart.push(None);
+            let (cs, ss) = if c.shortconv[l] {
+                ((sc_taps.saturating_sub(1).max(1) * dm.h * 4) as u64, 4u64)
+            } else {
+                ((c.conv_k.saturating_sub(1).max(1) * dm.ch * 4) as u64, (dm.vh * dm.d * dm.d * 4) as u64)
+            };
+            let (ca, cb) = g.buffer(cs)?;
+            let (sa, sb) = g.buffer(ss)?;
+            state_bytes.push((cb, cs));
+            state_bytes.push((sb, ss));
+            conv.push(Some(B { a: ca, b: cb }));
+            ssm.push(Some(B { a: sa, b: sb }));
+            kc.push(None);
+            vc.push(None);
+        }
+    }
+    if mtp {
+        conv.push(None);
+        ssm.push(None);
+        let (ka, kb) = g.buffer((max_pages * 8) as u64)?;
+        let (va, vb) = g.buffer((max_pages * 8) as u64)?;
+        kc.push(Some(B { a: ka, b: kb }));
+        vc.push(Some(B { a: va, b: vb }));
+        let (ba, bb) = g.buffer((nblk * ihd * 2) as u64)?;
+        kblk.push(Some(B { a: ba, b: bb }));
+        let ps = (4 * ihd * 4) as u64;
+        let (pa, pb) = g.buffer(ps)?;
+        state_bytes.push((pb, ps));
+        ikpart.push(Some(B { a: pa, b: pb }));
+    }
+    let hl = (3 * c.conv_k.saturating_sub(1).max(1) * dm.r * 4) as u64;
+    let (pa, pb) = g.buffer(hl)?;
+    state_bytes.push((pb, hl));
+    let mut snap_bufs = Vec::with_capacity(state_bytes.len());
+    let mut base_bufs = Vec::with_capacity(state_bytes.len());
+    for &(_, n) in &state_bytes {
+        snap_bufs.push(g.buffer(n)?.1);
+        base_bufs.push(g.buffer(n)?.1);
+    }
+    let bank = SeqBank {
+        conv,
+        ssm,
+        kc,
+        vc,
+        kblk,
+        ikpart,
+        ple_hist: B { a: pa, b: pb },
+        state_bytes,
+        snap_bufs,
+        base_bufs,
+        kv_slot: Vec::new(),
+        kv_pages: 0,
+        ck: HashMap::new(),
+    };
+    Ok((bank, mla_cache))
+}
+
+/// The (buffer, bytes) pairs whose rollback checkpoints a bank needs (speculative decoding).
+fn ck_states(bank: &SeqBank, c: &crate::model::Config, dm: Dims, ihd: usize) -> Vec<(B, u64)> {
+    let mut v = Vec::new();
+    for l in 0..bank.conv.len() {
+        if let Some(b) = bank.conv[l] {
+            v.push((b, (c.conv_k.saturating_sub(1).max(1) * dm.ch * 4) as u64));
+        }
+        if let Some(b) = bank.ssm[l] {
+            v.push((b, (dm.vh * dm.d * dm.d * 4) as u64));
+        }
+    }
+    for b in bank.ikpart.iter().flatten() {
+        v.push((*b, (4 * ihd * 4) as u64));
+    }
+    v.push((bank.ple_hist, (3 * c.conv_k.saturating_sub(1).max(1) * dm.r * 4) as u64));
+    v
+}
+
+/// Allocates rollback checkpoints (`slots` copies of each state) for one bank.
+fn alloc_ck(g: &mut Gpu, states: Vec<(B, u64)>, slots: u64) -> Result<HashMap<u64, (B, vk::Buffer, u64)>, String> {
+    let mut m = HashMap::new();
+    for (b, size) in states {
+        let (ca, cb) = g.buffer(size * slots)?;
+        m.insert(b.a, (B { a: ca, b: cb }, b.b, size));
+    }
+    Ok(m)
 }
 
 impl GpuModel {
@@ -454,82 +603,18 @@ impl GpuModel {
         let kv_pt = ((min_slot.next_multiple_of(256) / (2 * kv_row)) / 4 * 4).max(64);
         let kv_page_bytes = (kv_pt * 2 * kv_row) as u64;
         let max_pages = max_t.div_ceil(kv_pt) + 1;
-        let mut state_bytes = Vec::new();
-        let mut conv = Vec::new();
-        let mut ssm = Vec::new();
-        let mut kc = Vec::new();
-        let mut vc = Vec::new();
-        let mut kblk = Vec::new();
-        let mut ikpart = Vec::new();
-        let mut mla_cache: Vec<Option<B>> = Vec::new();
-        for l in 0..c.n_layer {
-            if let Some((kvr, _, _)) = c.mla {
-                let (a, b) = g.buffer((max_t * (kvr + c.rope_dims) * 2) as u64)?;
-                mla_cache.push(Some(B { a, b }));
-                conv.push(None);
-                ssm.push(None);
-                kc.push(None);
-                vc.push(None);
-                kblk.push(None);
-                ikpart.push(None);
-                continue;
-            }
-            mla_cache.push(None);
-            if c.full_attn[l] {
-                conv.push(None);
-                ssm.push(None);
-                let (ka, kb) = g.buffer((max_pages * 8) as u64)?;
-                let (va, vb) = g.buffer((max_pages * 8) as u64)?;
-                kc.push(Some(B { a: ka, b: kb }));
-                vc.push(Some(B { a: va, b: vb }));
-                let (ba, bb) = g.buffer((nblk * ihd * 2) as u64)?;
-                kblk.push(Some(B { a: ba, b: bb }));
-                let ps = (4 * ihd * 4) as u64;
-                let (pa, pb) = g.buffer(ps)?;
-                state_bytes.push((pb, ps));
-                ikpart.push(Some(B { a: pa, b: pb }));
-            } else {
-                kblk.push(None);
-                ikpart.push(None);
-                let (cs, ss) = if c.shortconv[l] {
-                    ((sc_taps.saturating_sub(1).max(1) * dm.h * 4) as u64, 4u64)
-                } else {
-                    ((c.conv_k.saturating_sub(1).max(1) * dm.ch * 4) as u64, (dm.vh * dm.d * dm.d * 4) as u64)
-                };
-                let (ca, cb) = g.buffer(cs)?;
-                let (sa, sb) = g.buffer(ss)?;
-                state_bytes.push((cb, cs));
-                state_bytes.push((sb, ss));
-                conv.push(Some(B { a: ca, b: cb }));
-                ssm.push(Some(B { a: sa, b: sb }));
-                kc.push(None);
-                vc.push(None);
-            }
-        }
         let mtp = w.contains_key(&format!("blk.{}.nextn.eh_proj.weight", c.n_layer));
-        if mtp {
-            conv.push(None);
-            ssm.push(None);
-            let (ka, kb) = g.buffer((max_pages * 8) as u64)?;
-            let (va, vb) = g.buffer((max_pages * 8) as u64)?;
-            kc.push(Some(B { a: ka, b: kb }));
-            vc.push(Some(B { a: va, b: vb }));
-            let (ba, bb) = g.buffer((nblk * ihd * 2) as u64)?;
-            kblk.push(Some(B { a: ba, b: bb }));
-            let ps = (4 * ihd * 4) as u64;
-            let (pa, pb) = g.buffer(ps)?;
-            state_bytes.push((pb, ps));
-            ikpart.push(Some(B { a: pa, b: pb }));
+        let nbanks = if c.mla.is_some() { 1 } else { crate::runtime::max_batch() };
+        let (bank0, mla_cache) = alloc_seq_bank(&mut g, c, dm, max_t, sc_taps, max_pages, nblk, ihd, mtp)?;
+        let mut seq_banks: Vec<Option<SeqBank>> = vec![None];
+        for _ in 1..nbanks {
+            let (mut extra, _) = alloc_seq_bank(&mut g, c, dm, max_t, sc_taps, max_pages, nblk, ihd, mtp)?;
+            if mtp || draft {
+                extra.ck = alloc_ck(&mut g, ck_states(&extra, c, dm, ihd), if draft { DF_CK } else { 1 })?;
+            }
+            seq_banks.push(Some(extra));
         }
-        let hl = (3 * c.conv_k.saturating_sub(1).max(1) * dm.r * 4) as u64;
-        let (pa, pb) = g.buffer(hl)?;
-        state_bytes.push((pb, hl));
-        let mut snap_bufs = Vec::with_capacity(state_bytes.len());
-        let mut base_bufs = Vec::with_capacity(state_bytes.len());
-        for &(_, n) in &state_bytes {
-            snap_bufs.push(g.buffer(n)?.1);
-            base_bufs.push(g.buffer(n)?.1);
-        }
+        let SeqBank { conv, ssm, kc, vc, kblk, ikpart, ple_hist, state_bytes, snap_bufs, base_bufs, .. } = bank0;
         let hin = g.host_buffer(((ho.brope + (NB / 4 + 2) * dm.rd) * 4) as u64)?;
         let bank_host = if bank_sc.is_empty() { None } else { Some((g.host_buffer(((ho.brope + (NB / 4 + 2) * dm.rd) * 4) as u64)?, g.readback_buffer(((NB * (dm.h + dm.ne) + c.vocab) * 4) as u64)?)) };
         let hout = g.readback_buffer(((NB * (dm.h + dm.ne) + c.vocab) * 4) as u64)?;
@@ -637,7 +722,7 @@ impl GpuModel {
             kblk,
             ikpart,
             idx,
-            ple_hist: B { a: pa, b: pb },
+            ple_hist,
             state_bytes,
             snap_bufs,
             base_bufs,
@@ -707,6 +792,8 @@ impl GpuModel {
             stream,
             stream_cap,
             streamed: 0,
+            seq_banks,
+            cur_bank: 0,
         };
         gm.pick_head()?;
         if gpu_exp && n > 0 {
@@ -788,6 +875,42 @@ impl GpuModel {
 
     pub fn prefill_chunk(&self) -> usize {
         if self.bank.is_some() { 2 * NB } else { NB }
+    }
+
+    /// Number of sequence banks on the GPU (one per concurrent sequence slot).
+    pub fn bank_count(&self) -> usize {
+        self.seq_banks.len()
+    }
+
+    /// Makes sequence bank `i` the one the kernels use. Only the handles move: the bank's buffers
+    /// become the installed ones and the previous bank's buffers go back into its slot. Nothing
+    /// is copied on the device, so this is cheap enough to run before every step.
+    pub fn activate(&mut self, i: usize) {
+        if i == self.cur_bank || i >= self.seq_banks.len() {
+            return;
+        }
+        let Some(incoming) = self.seq_banks[i].take() else { return };
+        let outgoing = self.exchange_bank(incoming);
+        self.seq_banks[self.cur_bank] = Some(outgoing);
+        self.cur_bank = i;
+    }
+
+    fn exchange_bank(&mut self, b: SeqBank) -> SeqBank {
+        SeqBank {
+            conv: std::mem::replace(&mut self.conv, b.conv),
+            ssm: std::mem::replace(&mut self.ssm, b.ssm),
+            kc: std::mem::replace(&mut self.kc, b.kc),
+            vc: std::mem::replace(&mut self.vc, b.vc),
+            kblk: std::mem::replace(&mut self.kblk, b.kblk),
+            ikpart: std::mem::replace(&mut self.ikpart, b.ikpart),
+            ple_hist: std::mem::replace(&mut self.ple_hist, b.ple_hist),
+            state_bytes: std::mem::replace(&mut self.state_bytes, b.state_bytes),
+            snap_bufs: std::mem::replace(&mut self.snap_bufs, b.snap_bufs),
+            base_bufs: std::mem::replace(&mut self.base_bufs, b.base_bufs),
+            kv_slot: std::mem::replace(&mut self.kv_slot, b.kv_slot),
+            kv_pages: std::mem::replace(&mut self.kv_pages, b.kv_pages),
+            ck: std::mem::replace(&mut self.ck, b.ck),
+        }
     }
 
     pub fn session(&mut self) -> Result<GSession, String> {
@@ -1673,8 +1796,10 @@ impl GpuModel {
                     }
                 }
                 let nm = rd(t, 1) as usize;
-                self.hits += rd(t, 26) as u64;
+                let h = rd(t, 26) as u64;
+                self.hits += h;
                 self.misses += nm as u64;
+                crate::hw::gpu::note_swaps(h, nm as u64, 0);
                 for k in 0..nm {
                     let e = rd(t, 2 + k) as usize;
                     let w = f32::from_bits(rd(t, 10 + k));
@@ -1935,6 +2060,7 @@ impl GpuModel {
             self.owner[slot] = Some(key);
             self.set_slot(key, Some(slot));
             self.swaps += 1;
+            crate::hw::gpu::note_swaps(0, 0, 1);
         }
         self.g.flush_stage()
     }

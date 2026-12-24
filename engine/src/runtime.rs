@@ -16,6 +16,7 @@ pub struct Engine {
     pub tok: tokenizer::Tokenizer,
     usage_path: PathBuf,
     pub turbo: bool,
+    pub seq_cap: usize,
 }
 
 fn read_usage(path: &Path, n_layer: usize, n_expert: usize) -> Option<Vec<f32>> {
@@ -95,14 +96,78 @@ pub fn warm(engine: std::sync::Weak<Engine>) {
     }
 }
 
-pub struct GpuState {
-    pub model: GpuModel,
+/// Prefix-reuse contexts of one sequence bank (see `GpuState::prepare`).
+#[derive(Default)]
+struct Ctx {
     live: Option<(GSession, Vec<u32>)>,
     snap: Option<(GSession, Vec<u32>)>,
     base: Option<(GSession, Vec<u32>)>,
 }
 
+/// The GPU and its sequence banks. `live`, `snap` and `base` are the contexts of the ACTIVE bank
+/// (`cur`). The other banks' contexts are parked in `parked` and swapped in by `select`, together
+/// with the device handles (`GpuModel::activate`).
+pub struct GpuState {
+    pub model: GpuModel,
+    live: Option<(GSession, Vec<u32>)>,
+    snap: Option<(GSession, Vec<u32>)>,
+    base: Option<(GSession, Vec<u32>)>,
+    cur: usize,
+    parked: Vec<Ctx>,
+    used: Vec<u64>,
+    tick: u64,
+}
+
 impl GpuState {
+    pub fn new(model: GpuModel) -> GpuState {
+        let n = model.bank_count();
+        GpuState {
+            model,
+            live: None,
+            snap: None,
+            base: None,
+            cur: 0,
+            parked: (0..n).map(|_| Ctx::default()).collect(),
+            used: vec![0; n],
+            tick: 0,
+        }
+    }
+
+    /// Makes sequence bank `i` the active one. Its prefix contexts are swapped in, the previous
+    /// bank's are parked, and the device handles follow (`GpuModel::activate`).
+    fn select(&mut self, i: usize) {
+        if i == self.cur || i >= self.parked.len() {
+            return;
+        }
+        let incoming = std::mem::take(&mut self.parked[i]);
+        let outgoing = Ctx {
+            live: std::mem::replace(&mut self.live, incoming.live),
+            snap: std::mem::replace(&mut self.snap, incoming.snap),
+            base: std::mem::replace(&mut self.base, incoming.base),
+        };
+        self.parked[self.cur] = outgoing;
+        self.model.activate(i);
+        self.cur = i;
+    }
+
+    fn touch(&mut self, i: usize) {
+        self.tick += 1;
+        if let Some(u) = self.used.get_mut(i) {
+            *u = self.tick;
+        }
+    }
+
+    /// Longest cached prefix of `ids` that bank `i` can restore.
+    fn reuse(&self, i: usize, ids: &[u32]) -> usize {
+        let (live, snap, base) = if i == self.cur { (&self.live, &self.snap, &self.base) } else { (&self.parked[i].live, &self.parked[i].snap, &self.parked[i].base) };
+        [live, snap, base].iter().filter_map(|c| c.as_ref()).filter(|e| e.1.len() < ids.len() && ids.starts_with(&e.1)).map(|e| e.1.len()).max().unwrap_or(0)
+    }
+
+    /// Chooses the bank for a new turn: the one with the longest reusable prefix, otherwise the
+    /// least recently used. Banks in `claimed` belong to running turns and are skipped.
+    fn pick(&self, ids: &[u32], claimed: &[usize]) -> Option<usize> {
+        (0..self.parked.len()).filter(|i| !claimed.contains(i)).max_by_key(|&i| (self.reuse(i, ids), std::cmp::Reverse(self.used[i])))
+    }
     fn prepare(&mut self, ids: &[u32]) -> Result<usize, String> {
         let usable = |c: &[u32]| c.len() < ids.len() && ids.starts_with(c);
         if let Some((_, c)) = &self.live {
@@ -376,7 +441,7 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                             if let Some(v) = read_usage(&usage_path, model.cfg.n_layer, model.cfg.n_expert) {
                                 g.set_usage(&v);
                             }
-                            break Some(GpuState { model: g, live: None, snap: None, base: None });
+                            break Some(GpuState::new(g));
                         }
                         Err(e) if retry && e.contains("allocat") => {
                             ipc::log("info", format!("GPU load did not fit ({e}), retrying with a smaller expert cache"));
@@ -392,7 +457,9 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
             None => None,
         }
     };
-    Ok((Engine { model, gpu: std::sync::Mutex::new(gpu), tok, usage_path, turbo: active }, used))
+    let seq_cap = gpu.as_ref().map(|st| st.model.bank_count()).unwrap_or_else(max_batch);
+    ipc::log("info", format!("continuous batching: up to {seq_cap} sequence(s) at once"));
+    Ok((Engine { model, gpu: std::sync::Mutex::new(gpu), tok, usage_path, turbo: active, seq_cap }, used))
 }
 
 pub const PREFILL_SWAPS_PER_TOKEN: usize = 4;
@@ -478,239 +545,660 @@ fn seen_before(all: &[u32], most: usize) -> Vec<u32> {
     Vec::new()
 }
 
-fn run_turn(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: &AtomicBool, base_len: usize) -> Result<Turn, String> {
-    let tok = &engine.tok;
-    let start = Instant::now();
-    let mut gpu_guard = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
-    let room = gpu_guard.as_ref().map(|st| st.model.max_t.saturating_sub(ids.len() + 8)).unwrap_or(usize::MAX);
-    let max_tokens = params.max_tokens.min(room);
-    let mut s = engine.model.session();
-    if let Some(st) = gpu_guard.as_ref() {
-        let limit = st.model.max_t;
-        if ids.len() + 16 > limit {
-            return Err(format!("This chat is {} tokens long, which is more than the context length of {} tokens. Compact the chat, raise the context length, or start a new chat.", ids.len(), limit));
+/// Largest number of chat turns that run at once (`LMX_MAX_BATCH`, default 2, at most 8). The GPU
+/// keeps one sequence bank per slot. MLA models keep one bank, so they get one slot.
+pub fn max_batch() -> usize {
+    std::env::var("LMX_MAX_BATCH").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2).clamp(1, 8)
+}
+
+// ---- Continuous batching ---------------------------------------------------------------------
+//
+// A chat turn is a `Job`, a resumable state machine. Each `Job::step` does ONE unit of GPU work:
+// Start (claim a sequence bank, reuse the longest cached prefix, queue the prefill), one prefill
+// chunk, the base snapshot, the final snapshot with the first logits, the sampler setup, or one
+// generated token (a speculative step when the drafter is on). Between steps a job holds no GPU
+// lock, so other turns run in between.
+//
+// The scheduler is process-wide (`SCHED`):
+// - admit: turns enter FIFO. At most `Engine::seq_cap` run at once. That is the number of
+//   sequence banks on the GPU, so an admitted turn can always claim one.
+// - claim / claimed_by: an admitted turn claims its bank in its first step. Bank picking never
+//   hands a claimed bank to another turn, or to prime and pc_prime.
+// - step_begin / step_end: one GPU step at a time. Ready turns are granted round-robin in
+//   admission order, starting after the last granted turn, so two turns alternate token by
+//   token. A turn cancelled while it waits leaves at once. With one turn the grant is immediate
+//   and the path is the single-request path, split into steps.
+// - exclusive: prime and pc_prime run a whole prefill on the GPU. They block new grants and wait
+//   for the step in flight, so no turn sees its bank change under it.
+//
+// Per sequence on the GPU: the `SeqBank` in gmodel.rs (recurrent state, snapshots, KV page tables,
+// block index keys, checkpoints), and the prefix contexts parked in `GpuState`.
+// Shared: expert weights, the expert slot pool (KV pages included, owned per bank), the expert
+// swap pipeline and usage counters, and the drafter. The drafter state is only a speculation
+// hint, and every draft is verified by the target model, so sharing it can lower the acceptance
+// rate but cannot change the output.
+//
+// Not done: one GPU dispatch that carries token rows from several sequences. Attention and the
+// recurrent layers still run per sequence, so steps interleave rather than fuse.
+
+struct SchedState {
+    next: u64,
+    queue: std::collections::VecDeque<u64>,
+    active: Vec<u64>,
+    ready: Vec<u64>,
+    last: u64,
+    stepping: bool,
+    exclusive: bool,
+    banks: Vec<(u64, usize)>,
+}
+
+static SCHED: std::sync::Mutex<SchedState> = std::sync::Mutex::new(SchedState {
+    next: 1,
+    queue: std::collections::VecDeque::new(),
+    active: Vec::new(),
+    ready: Vec::new(),
+    last: 0,
+    stepping: false,
+    exclusive: false,
+    banks: Vec::new(),
+});
+static SCHED_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+fn sched() -> std::sync::MutexGuard<'static, SchedState> {
+    SCHED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn sched_wait(g: std::sync::MutexGuard<'static, SchedState>) -> std::sync::MutexGuard<'static, SchedState> {
+    match SCHED_CV.wait_timeout(g, std::time::Duration::from_millis(50)) {
+        Ok((g, _)) => g,
+        Err(e) => e.into_inner().0,
+    }
+}
+
+/// Waits for a slot. Returns None if the turn was cancelled while it queued.
+fn admit(cancel: &AtomicBool, cap: usize) -> Option<u64> {
+    let mut s = sched();
+    let id = s.next;
+    s.next += 1;
+    s.queue.push_back(id);
+    loop {
+        if s.queue.front() == Some(&id) && s.active.len() < cap.max(1) {
+            s.queue.pop_front();
+            s.active.push(id);
+            return Some(id);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            s.queue.retain(|&q| q != id);
+            SCHED_CV.notify_all();
+            return None;
+        }
+        s = sched_wait(s);
+    }
+}
+
+/// Removes a finished turn from the scheduler and releases its bank claim.
+fn leave(id: u64) {
+    let mut s = sched();
+    s.active.retain(|&a| a != id);
+    s.ready.retain(|&r| r != id);
+    s.banks.retain(|e| e.0 != id);
+    SCHED_CV.notify_all();
+}
+
+struct Admission(u64);
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        leave(self.0);
+    }
+}
+
+fn claim(seq: u64, bank: usize) {
+    sched().banks.push((seq, bank));
+}
+
+/// Banks claimed by turns other than `seq`.
+fn claimed_by(seq: u64) -> Vec<usize> {
+    sched().banks.iter().filter(|e| e.0 != seq).map(|e| e.1).collect()
+}
+
+/// The turn that gets the next step: the first ready turn after the last granted one.
+fn next_ready(s: &SchedState) -> Option<u64> {
+    let n = s.active.len();
+    if n == 0 {
+        return None;
+    }
+    let start = s.active.iter().position(|&a| a == s.last).map(|p| p + 1).unwrap_or(0);
+    (0..n).map(|k| s.active[(start + k) % n]).find(|a| s.ready.contains(a))
+}
+
+/// Blocks until it is `id`'s turn to run one GPU step. Returns false if cancelled meanwhile.
+fn step_begin(id: u64, cancel: &AtomicBool) -> bool {
+    let mut s = sched();
+    s.ready.push(id);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            s.ready.retain(|&r| r != id);
+            SCHED_CV.notify_all();
+            return false;
+        }
+        if !s.stepping && !s.exclusive && next_ready(&s) == Some(id) {
+            s.ready.retain(|&r| r != id);
+            s.stepping = true;
+            s.last = id;
+            return true;
+        }
+        s = sched_wait(s);
+    }
+}
+
+fn step_end() {
+    let mut s = sched();
+    s.stepping = false;
+    SCHED_CV.notify_all();
+}
+
+/// Ends a step when dropped, including on early return.
+struct StepEnd;
+
+impl Drop for StepEnd {
+    fn drop(&mut self) {
+        step_end();
+    }
+}
+
+/// Runs `f` with the GPU to itself: waits for the step in flight, keeps new steps out, and hands
+/// `f` the banks that running turns own. `prime` and `pc_prime` use it.
+fn exclusive<T>(f: impl FnOnce(&[usize]) -> T) -> T {
+    {
+        let mut s = sched();
+        while s.exclusive {
+            s = sched_wait(s);
+        }
+        s.exclusive = true;
+        while s.stepping {
+            s = sched_wait(s);
         }
     }
-    let reused = match gpu_guard.as_mut() {
-        Some(st) => st.prepare(ids).unwrap_or_else(|e| {
-            ipc::log("error", format!("GPU session failed: {e}"));
-            0
-        }),
-        None => 0,
-    };
-    ipc::send(&Json::obj().set("type", "gen_start").set("id", id).set("prompt_tokens", ids.len()).set("prefilled_tokens", reused));
-    let mut logits = None;
-    let mut cancelled = false;
-    let chunk = gpu_guard.as_ref().map(|st| st.model.prefill_chunk()).unwrap_or(1);
-    let end = ids.len() - 1;
-    let split = if base_len > reused && base_len <= end && gpu_guard.as_ref().map(|st| !st.has_base(&ids[..base_len])).unwrap_or(false) { base_len } else { reused };
-    for (a, b) in [(reused, split), (split, end)] {
-        for ch in ids[a..b].chunks(chunk) {
-            if cancel.load(Ordering::Relaxed) {
-                cancelled = true;
-                break;
-            }
-            run(&mut gpu_guard, &engine.model, &mut s, ch, false, PREFILL_SWAPS_PER_TOKEN * ch.len());
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            let mut s = sched();
+            s.exclusive = false;
+            SCHED_CV.notify_all();
         }
-        if a == reused && split > reused && !cancelled {
-            if let Some(st) = gpu_guard.as_mut() {
-                if let Err(e) = st.mark_base() {
-                    ipc::log("error", format!("GPU base snapshot failed: {e}"));
+    }
+    let _end = End;
+    let claimed = claimed_by(0);
+    f(&claimed)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Start,
+    Prefill,
+    Mark,
+    Setup,
+    Gen,
+    Over,
+}
+
+#[derive(PartialEq)]
+enum Flow {
+    Continue,
+    Done,
+}
+
+enum Pre {
+    Chunk(usize, usize),
+    Base,
+}
+
+fn pick_tok(bans: &[u32], params: &GenParams, lg: &[f32], rng: &mut u64) -> u32 {
+    if bans.iter().all(|&b| b as usize >= lg.len()) {
+        return model::sample(lg, params.temp, params.top_k, params.top_p, rng);
+    }
+    let mut v = lg.to_vec();
+    for &b in bans {
+        if (b as usize) < v.len() {
+            v[b as usize] = f32::NEG_INFINITY;
+        }
+    }
+    model::sample(&v, params.temp, params.top_k, params.top_p, rng)
+}
+
+/// One chat turn, resumable between GPU steps. The phases map onto the single-request path:
+/// `start` is its prefix reuse and prefill set-up, `gen_step` is its token loop, and `finish` is
+/// its epilogue (flush, tool-call parsing, the turn record).
+struct Job<'a> {
+    id: &'a str,
+    ids: &'a [u32],
+    params: &'a GenParams,
+    cancel: &'a AtomicBool,
+    base_len: usize,
+    seq: u64,
+    start: Instant,
+    first: Instant,
+    bank: Option<usize>,
+    cpu: model::Session,
+    out: Out<'a>,
+    stops: Vec<u32>,
+    bans: Vec<u32>,
+    phase: Phase,
+    pre: std::collections::VecDeque<Pre>,
+    cancelled: bool,
+    reused: usize,
+    max_tokens: usize,
+    logits: Option<Vec<f32>>,
+    ttft_ms: f64,
+    rng: u64,
+    think_limit: usize,
+    think_cut: Option<u32>,
+    has_df: bool,
+    ema: f32,
+    cool: usize,
+    rate_s: f64,
+    rate_p: f64,
+    tries: usize,
+    next: Option<u32>,
+    written: Vec<u32>,
+}
+
+impl<'a> Job<'a> {
+    fn new(engine: &'a Engine, id: &'a str, ids: &'a [u32], params: &'a GenParams, cancel: &'a AtomicBool, base_len: usize, seq: u64) -> Job<'a> {
+        let tok = &engine.tok;
+        let start = Instant::now();
+        let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|return|>", "<|call|>", "<|user|>", "<|observation|>", "<turn|>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
+        let gemma = tok.style == tokenizer::ChatStyle::Gemma;
+        let think_end = if gemma { tok.special("<channel|>") } else { tok.special("</think>") };
+        let out = Out {
+            id,
+            tok,
+            dec: StreamDecoder::default(),
+            pending: String::new(),
+            pending_n: 0,
+            n: 0,
+            thinking: params.effort != Effort::Off && think_end.is_some() && !matches!(tok.style, tokenizer::ChatStyle::QwenPlain | tokenizer::ChatStyle::Harmony | tokenizer::ChatStyle::ThinkPlain | tokenizer::ChatStyle::Gemma),
+            think_end,
+            think_start: if gemma { tok.special("<|channel>") } else { tok.special("<think>") },
+            skip_line: false,
+            call_sent: 0,
+            harmony: if tok.style == tokenizer::ChatStyle::Harmony { ["<|channel|>", "<|message|>", "<|end|>", "<|start|>"].iter().map(|s| tok.special(s)).collect::<Option<Vec<u32>>>().map(|v| [v[0], v[1], v[2], v[3]]) } else { None },
+            hmode: 1,
+            hchan: String::new(),
+            last_flush: Instant::now(),
+            raw: String::new(),
+            reasoning: String::new(),
+            think_n: 0,
+            call: None,
+            calls: Vec::new(),
+            tc: if tok.lfm_tools { (tok.special("<|tool_call_start|>"), tok.special("<|tool_call_end|>")) } else { (tok.special("<tool_call>"), tok.special("</tool_call>")) },
+            lfm: tok.lfm_tools,
+        };
+        let mut bans: Vec<u32> = Vec::new();
+        if params.effort == Effort::Off && tok.style == tokenizer::ChatStyle::ThinkPlain && !tok.lfm_tools {
+            bans.extend(tok.special("<think>"));
+        }
+        if params.no_tools {
+            bans.extend(tok.special("<tool_call>"));
+            bans.extend(tok.special("<|tool_call_start|>"));
+        }
+        Job {
+            id,
+            ids,
+            params,
+            cancel,
+            base_len,
+            seq,
+            start,
+            first: start,
+            bank: None,
+            cpu: engine.model.session(),
+            out,
+            stops,
+            bans,
+            phase: Phase::Start,
+            pre: std::collections::VecDeque::new(),
+            cancelled: false,
+            reused: 0,
+            max_tokens: 0,
+            logits: None,
+            ttft_ms: 0.0,
+            rng: 0,
+            think_limit: 0,
+            think_cut: None,
+            has_df: false,
+            ema: 3.0,
+            cool: 0,
+            rate_s: 0.0,
+            rate_p: 0.0,
+            tries: 0,
+            next: None,
+            written: Vec::new(),
+        }
+    }
+
+    /// Performs one unit of work. Returns Done when the turn has finished.
+    fn step(&mut self, engine: &Engine, gpu: &mut Option<GpuState>) -> Result<Flow, String> {
+        if let (Some(st), Some(b)) = (gpu.as_mut(), self.bank) {
+            st.select(b);
+        }
+        let flow = match self.phase {
+            Phase::Start => {
+                self.start(gpu)?;
+                Flow::Continue
+            }
+            Phase::Prefill => self.prefill_step(engine, gpu),
+            Phase::Mark => {
+                self.mark_step(engine, gpu);
+                Flow::Continue
+            }
+            Phase::Setup => {
+                self.setup_step(engine, gpu);
+                Flow::Continue
+            }
+            Phase::Gen => self.gen_step(engine, gpu)?,
+            Phase::Over => Flow::Done,
+        };
+        if flow == Flow::Done {
+            if let Some(st) = gpu.as_mut() {
+                if let Some(r) = st.model.g.prof_report() {
+                    ipc::log("info", r);
                 }
             }
         }
+        Ok(flow)
     }
-    if !cancelled {
-        if let Some(st) = gpu_guard.as_mut() {
+
+    /// Context check, bank claim, prefix reuse, and the prefill queue.
+    fn start(&mut self, gpu: &mut Option<GpuState>) -> Result<(), String> {
+        let ids = self.ids;
+        let max_t = gpu.as_ref().map(|st| st.model.max_t);
+        if let Some(limit) = max_t {
+            if ids.len() + 16 > limit {
+                return Err(format!("This chat is {} tokens long, which is more than the context length of {} tokens. Compact the chat, raise the context length, or start a new chat.", ids.len(), limit));
+            }
+        }
+        self.max_tokens = self.params.max_tokens.min(max_t.map(|m| m.saturating_sub(ids.len() + 8)).unwrap_or(usize::MAX));
+        if let Some(st) = gpu.as_mut() {
+            let claimed = claimed_by(self.seq);
+            let Some(b) = st.pick(ids, &claimed) else { return Err("no free sequence bank on the GPU".into()) };
+            st.select(b);
+            st.touch(b);
+            claim(self.seq, b);
+            self.bank = Some(b);
+        }
+        let reused = match gpu.as_mut() {
+            Some(st) => st.prepare(ids).unwrap_or_else(|e| {
+                ipc::log("error", format!("GPU session failed: {e}"));
+                0
+            }),
+            None => 0,
+        };
+        self.reused = reused;
+        ipc::send(&Json::obj().set("type", "gen_start").set("id", self.id).set("prompt_tokens", ids.len()).set("prefilled_tokens", reused));
+        let chunk = gpu.as_ref().map(|st| st.model.prefill_chunk()).unwrap_or(1);
+        let end = ids.len() - 1;
+        let split = if self.base_len > reused && self.base_len <= end && gpu.as_ref().map(|st| !st.has_base(&ids[..self.base_len])).unwrap_or(false) { self.base_len } else { reused };
+        for (a, b) in [(reused, split), (split, end)] {
+            let mut at = a;
+            while at < b {
+                let to = (at + chunk).min(b);
+                self.pre.push_back(Pre::Chunk(at, to));
+                at = to;
+            }
+            if a == reused && split > reused {
+                self.pre.push_back(Pre::Base);
+            }
+        }
+        self.phase = Phase::Prefill;
+        Ok(())
+    }
+
+    fn prefill_step(&mut self, engine: &Engine, gpu: &mut Option<GpuState>) -> Flow {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.cancelled = true;
+            self.pre.clear();
+            self.phase = Phase::Over;
+            return Flow::Continue;
+        }
+        match self.pre.pop_front() {
+            Some(Pre::Chunk(a, b)) => {
+                run(gpu, &engine.model, &mut self.cpu, &self.ids[a..b], false, PREFILL_SWAPS_PER_TOKEN * (b - a));
+            }
+            Some(Pre::Base) => {
+                if let Some(st) = gpu.as_mut() {
+                    if let Err(e) = st.mark_base() {
+                        ipc::log("error", format!("GPU base snapshot failed: {e}"));
+                    }
+                }
+            }
+            None => self.phase = Phase::Mark,
+        }
+        Flow::Continue
+    }
+
+    fn mark_step(&mut self, engine: &Engine, gpu: &mut Option<GpuState>) {
+        if let Some(st) = gpu.as_mut() {
             if let Err(e) = st.mark() {
                 ipc::log("error", format!("GPU snapshot failed: {e}"));
             }
         }
-        logits = run(&mut gpu_guard, &engine.model, &mut s, &ids[ids.len() - 1..], true, 3);
+        let last = self.ids.len() - 1;
+        self.logits = run(gpu, &engine.model, &mut self.cpu, &self.ids[last..], true, 3);
+        self.ttft_ms = self.start.elapsed().as_secs_f64() * 1000.0;
+        self.phase = Phase::Setup;
     }
-    let ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|return|>", "<|call|>", "<|user|>", "<|observation|>", "<turn|>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
-    let mut rng = (start.elapsed().as_nanos() as u64) ^ 0x9E37_79B9_7F4A_7C15 ^ (std::process::id() as u64) << 32;
-    let first = Instant::now();
-    let gemma = tok.style == tokenizer::ChatStyle::Gemma;
-    let think_end = if gemma { tok.special("<channel|>") } else { tok.special("</think>") };
-    let mut out = Out {
-        id,
-        tok,
-        dec: StreamDecoder::default(),
-        pending: String::new(),
-        pending_n: 0,
-        n: 0,
-        thinking: params.effort != Effort::Off && think_end.is_some() && !matches!(tok.style, tokenizer::ChatStyle::QwenPlain | tokenizer::ChatStyle::Harmony | tokenizer::ChatStyle::ThinkPlain | tokenizer::ChatStyle::Gemma),
-        think_end,
-        think_start: if gemma { tok.special("<|channel>") } else { tok.special("<think>") },
-        skip_line: false,
-        call_sent: 0,
-        harmony: if tok.style == tokenizer::ChatStyle::Harmony { ["<|channel|>", "<|message|>", "<|end|>", "<|start|>"].iter().map(|s| tok.special(s)).collect::<Option<Vec<u32>>>().map(|v| [v[0], v[1], v[2], v[3]]) } else { None },
-        hmode: 1,
-        hchan: String::new(),
-        last_flush: Instant::now(),
-        raw: String::new(),
-        reasoning: String::new(),
-        think_n: 0,
-        call: None,
-        calls: Vec::new(),
-        tc: if tok.lfm_tools { (tok.special("<|tool_call_start|>"), tok.special("<|tool_call_end|>")) } else { (tok.special("<tool_call>"), tok.special("</tool_call>")) },
-        lfm: tok.lfm_tools,
-    };
-    let has_df = gpu_guard.as_ref().map(|st| st.model.drafter.is_some()).unwrap_or(false);
-    let (mut ema, mut cool) = (3.0f32, if has_df { 3usize } else { 0 });
-    let (mut rate_s, mut rate_p, mut tries) = (0f64, 0f64, 0usize);
-    let mut bans: Vec<u32> = Vec::new();
-    if params.effort == Effort::Off && tok.style == tokenizer::ChatStyle::ThinkPlain && !tok.lfm_tools {
-        bans.extend(tok.special("<think>"));
-    }
-    if params.no_tools {
-        bans.extend(tok.special("<tool_call>"));
-        bans.extend(tok.special("<|tool_call_start|>"));
-    }
-    let pick = |lg: &[f32], rng: &mut u64| -> u32 {
-        if bans.iter().all(|&b| b as usize >= lg.len()) {
-            return model::sample(lg, params.temp, params.top_k, params.top_p, rng);
+
+    /// Sampler and token-loop state, the first token, and the speculative-decoding flags.
+    fn setup_step(&mut self, engine: &Engine, gpu: &mut Option<GpuState>) {
+        let tok = &engine.tok;
+        let params = self.params;
+        self.first = Instant::now();
+        let mut rng = (self.start.elapsed().as_nanos() as u64) ^ 0x9E37_79B9_7F4A_7C15 ^ (std::process::id() as u64) << 32;
+        let has_df = gpu.as_ref().map(|st| st.model.drafter.is_some()).unwrap_or(false);
+        self.cool = if has_df { 3 } else { 0 };
+        self.ema = 3.0;
+        self.has_df = has_df && !params.no_tools;
+        let think_limit = if tok.lfm_tools && params.effort == Effort::Off {
+            if params.think_limit == 0 {
+                LFM_QUICK_THINK
+            } else {
+                params.think_limit.min(LFM_QUICK_THINK)
+            }
+        } else {
+            params.think_limit
+        };
+        self.think_limit = think_limit;
+        self.think_cut = if self.out.harmony.is_none() && think_limit > 0 { self.out.think_end } else { None };
+        self.next = self.logits.as_ref().map(|lg| pick_tok(&self.bans, params, lg, &mut rng));
+        if let (true, true, Some(tc)) = (params.act_first, self.next.is_some(), self.out.tc.0) {
+            let mut lead = vec![tc];
+            if !self.out.lfm {
+                lead.extend(tok.encode("\n<function=computer>\n<parameter=action>\n"));
+            }
+            let end = lead.pop();
+            if !lead.is_empty() {
+                for &t in &lead {
+                    self.out.push(t);
+                }
+                run(gpu, &engine.model, &mut self.cpu, &lead, false, 3);
+            }
+            self.next = end;
         }
-        let mut v = lg.to_vec();
-        for &b in &bans {
-            if (b as usize) < v.len() {
-                v[b as usize] = f32::NEG_INFINITY;
+        self.written = if params.copy_ahead && self.has_df { self.ids.to_vec() } else { Vec::new() };
+        if let (false, Some(tc)) = (self.written.is_empty(), self.out.call.as_ref().and(self.out.tc.0)) {
+            self.written.push(tc);
+            if !self.out.lfm {
+                self.written.extend(tok.encode("\n<function=computer>\n<parameter=action>\n"));
+                self.written.pop();
             }
         }
-        model::sample(&v, params.temp, params.top_k, params.top_p, rng)
-    };
-    let has_df = has_df && !params.no_tools;
-    let think_limit = if tok.lfm_tools && params.effort == Effort::Off { if params.think_limit == 0 { LFM_QUICK_THINK } else { params.think_limit.min(LFM_QUICK_THINK) } } else { params.think_limit };
-    let think_cut = if out.harmony.is_none() && think_limit > 0 { out.think_end } else { None };
-    let mut next = logits.as_ref().map(|lg| pick(lg, &mut rng));
-    if let (true, true, Some(tc)) = (params.act_first, next.is_some(), out.tc.0) {
-        let mut lead = vec![tc];
-        if !out.lfm {
-            lead.extend(tok.encode("\n<function=computer>\n<parameter=action>\n"));
-        }
-        let end = lead.pop();
-        if !lead.is_empty() {
-            for &t in &lead {
-                out.push(t);
-            }
-            run(&mut gpu_guard, &engine.model, &mut s, &lead, false, 3);
-        }
-        next = end;
+        self.rng = rng;
+        self.phase = Phase::Gen;
     }
-    let mut written: Vec<u32> = if params.copy_ahead && has_df { ids.to_vec() } else { Vec::new() };
-    if let (false, Some(tc)) = (written.is_empty(), out.call.as_ref().and(out.tc.0)) {
-        written.push(tc);
-        if !out.lfm {
-            written.extend(tok.encode("\n<function=computer>\n<parameter=action>\n"));
-            written.pop();
+
+    /// One iteration of the token loop: a plain step, a speculative step, or a guess check.
+    fn gen_step(&mut self, engine: &Engine, gpu: &mut Option<GpuState>) -> Result<Flow, String> {
+        let max_tokens = self.max_tokens;
+        if self.cancelled || self.out.n >= max_tokens {
+            return Ok(Flow::Done);
         }
-    }
-    'gen: while !cancelled && out.n < max_tokens {
-        let Some(mut t) = next else { break };
-        if let Some(te) = think_cut {
-            if out.thinking && out.think_n >= think_limit {
+        let Some(mut t) = self.next else { return Ok(Flow::Done) };
+        if let Some(te) = self.think_cut {
+            if self.out.thinking && self.out.think_n >= self.think_limit {
                 t = te;
             }
         }
-        if stops.contains(&t) {
-            break;
+        if self.stops.contains(&t) {
+            return Ok(Flow::Done);
         }
-        out.push(t);
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
+        self.out.push(t);
+        if self.cancel.load(Ordering::Relaxed) {
+            self.cancelled = true;
+            return Ok(Flow::Done);
         }
-        let left = max_tokens - out.n;
+        let left = max_tokens - self.out.n;
         if left == 0 {
-            break;
+            return Ok(Flow::Done);
         }
-        if !written.is_empty() {
-            written.push(t);
-            let guess = if out.call.is_some() { seen_before(&written, left.min(7)) } else { Vec::new() };
+        if !self.written.is_empty() {
+            self.written.push(t);
+            let guess = if self.out.call.is_some() { seen_before(&self.written, left.min(7)) } else { Vec::new() };
             if guess.len() >= 2 {
-                match gpu_guard.as_mut().unwrap().check(t, &guess, params, &mut rng) {
+                let st = gpu.as_mut().ok_or("no GPU session")?;
+                match st.check(t, &guess, self.params, &mut self.rng) {
                     Ok((acc, nt)) => {
                         for &a in &acc {
-                            if stops.contains(&a) {
-                                break 'gen;
+                            if self.stops.contains(&a) {
+                                return Ok(Flow::Done);
                             }
-                            out.push(a);
-                            written.push(a);
+                            self.out.push(a);
+                            self.written.push(a);
                         }
-                        next = Some(nt);
+                        self.next = Some(nt);
                     }
                     Err(e) => {
                         ipc::log("error", format!("GPU forward failed: {e}"));
-                        next = None;
+                        self.next = None;
                     }
                 }
-                continue;
+                return Ok(Flow::Continue);
             }
         }
-        if has_df && cool == 0 {
-            let k = (if ema > 4.0 { 7 } else if ema > 2.5 { 5 } else if ema > 1.2 { 3 } else { 2 }).min(left);
-            let st = gpu_guard.as_mut().unwrap();
+        if self.has_df && self.cool == 0 {
+            let k = (if self.ema > 4.0 {
+                7
+            } else if self.ema > 2.5 {
+                5
+            } else if self.ema > 1.2 {
+                3
+            } else {
+                2
+            })
+            .min(left);
+            let st = gpu.as_mut().ok_or("no GPU session")?;
             let ts = Instant::now();
-            match st.spec(t, k, params, &mut rng) {
+            match st.spec(t, k, self.params, &mut self.rng) {
                 Ok((acc, nt)) => {
                     let dt = ts.elapsed().as_secs_f64();
-                    ema = 0.7 * ema + 0.3 * acc.len() as f32;
+                    self.ema = 0.7 * self.ema + 0.3 * acc.len() as f32;
                     let r = (acc.len() + 1) as f64 / dt.max(1e-6);
-                    rate_s = if tries == 0 { r } else { 0.75 * rate_s + 0.25 * r };
-                    tries += 1;
-                    if tries >= 3 && rate_p > 0.0 && rate_s < rate_p {
-                        cool = 24;
-                        tries = 0;
+                    self.rate_s = if self.tries == 0 { r } else { 0.75 * self.rate_s + 0.25 * r };
+                    self.tries += 1;
+                    if self.tries >= 3 && self.rate_p > 0.0 && self.rate_s < self.rate_p {
+                        self.cool = 24;
+                        self.tries = 0;
                     }
                     for &a in &acc {
-                        if stops.contains(&a) {
-                            break 'gen;
+                        if self.stops.contains(&a) {
+                            return Ok(Flow::Done);
                         }
-                        out.push(a);
-                        if !written.is_empty() {
-                            written.push(a);
+                        self.out.push(a);
+                        if !self.written.is_empty() {
+                            self.written.push(a);
                         }
                     }
-                    next = Some(nt);
+                    self.next = Some(nt);
                 }
                 Err(e) => {
                     ipc::log("error", format!("GPU forward failed: {e}"));
-                    next = None;
+                    self.next = None;
                 }
             }
-            continue;
+            return Ok(Flow::Continue);
         }
         let ts = Instant::now();
-        let lg = run(&mut gpu_guard, &engine.model, &mut s, &[t], true, 3);
+        let lg = run(gpu, &engine.model, &mut self.cpu, &[t], true, 3);
         let dt = ts.elapsed().as_secs_f64();
-        rate_p = if rate_p == 0.0 { 1.0 / dt.max(1e-6) } else { 0.8 * rate_p + 0.2 / dt.max(1e-6) };
-        next = lg.as_ref().map(|lg| pick(lg, &mut rng));
-        if cool > 0 {
-            cool -= 1;
-            if cool == 0 {
-                ema = ema.max(1.5);
+        self.rate_p = if self.rate_p == 0.0 { 1.0 / dt.max(1e-6) } else { 0.8 * self.rate_p + 0.2 / dt.max(1e-6) };
+        let mut rng = self.rng;
+        self.next = lg.as_ref().map(|lg| pick_tok(&self.bans, self.params, lg, &mut rng));
+        self.rng = rng;
+        if self.cool > 0 {
+            self.cool -= 1;
+            if self.cool == 0 {
+                self.ema = self.ema.max(1.5);
             }
         }
+        Ok(Flow::Continue)
     }
-    if let Some(st) = gpu_guard.as_mut() {
-        if let Some(r) = st.model.g.prof_report() {
-            ipc::log("info", r);
+
+    /// Flushes the output and parses tool calls. Turns the job into its `Turn` record.
+    fn finish(mut self) -> Turn {
+        self.out.flush();
+        if let Some(buf) = self.out.call.take() {
+            if self.out.lfm {
+                let calls = parse_lfm_calls(&buf);
+                self.out.calls.extend(calls);
+            } else if let Some(c) = parse_call(&buf) {
+                self.out.calls.push(c);
+            }
+        }
+        let n = self.out.n;
+        let full = !self.cancelled && n >= self.max_tokens && self.max_tokens < self.params.max_tokens;
+        Turn {
+            text: self.out.raw,
+            reasoning: self.out.reasoning,
+            calls: self.out.calls,
+            n,
+            cancelled: self.cancelled,
+            full,
+            prompt: self.ids.len(),
+            reused: self.reused,
+            ttft_ms: self.ttft_ms,
+            secs: self.first.elapsed().as_secs_f64(),
         }
     }
-    drop(gpu_guard);
+}
+
+fn run_turn(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: &AtomicBool, base_len: usize) -> Result<Turn, String> {
+    let seq = match admit(cancel, engine.seq_cap) {
+        Some(seq) => seq,
+        None => {
+            let mut job = Job::new(engine, id, ids, params, cancel, base_len, 0);
+            job.cancelled = true;
+            return Ok(job.finish());
+        }
+    };
+    let _slot = Admission(seq);
+    let mut job = Job::new(engine, id, ids, params, cancel, base_len, seq);
+    loop {
+        if !step_begin(seq, cancel) {
+            job.cancelled = true;
+            break;
+        }
+        let flow = {
+            let _end = StepEnd;
+            let mut gpu = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
+            job.step(engine, &mut gpu)?
+        };
+        if flow == Flow::Done {
+            break;
+        }
+    }
     engine.save_usage();
-    out.flush();
-    if let Some(buf) = out.call.take() {
-        if out.lfm {
-            out.calls.extend(parse_lfm_calls(&buf));
-        } else if let Some(c) = parse_call(&buf) {
-            out.calls.push(c);
-        }
-    }
-    let n = out.n;
-    Ok(Turn { text: out.raw, reasoning: out.reasoning, calls: out.calls, n, cancelled, full: !cancelled && n >= max_tokens && max_tokens < params.max_tokens, prompt: ids.len(), reused, ttft_ms, secs: first.elapsed().as_secs_f64() })
+    Ok(job.finish())
 }
 
 fn done_json(t: &Turn, total_n: usize, secs: f64, ttft: f64) -> Json {
@@ -733,23 +1221,28 @@ pub fn prime(engine: &Engine, effort: Effort, video: bool) -> Result<bool, Strin
     }
     let ids = tokenizer::chat_prompt_full(&engine.tok, &base, effort, Some(&tools::schema()), false)?;
     PRIME_STOP.store(false, Ordering::Relaxed);
-    let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(st) = g.as_mut() else { return Ok(false) };
-    if st.has_base(&ids) || PRIME_STOP.load(Ordering::Relaxed) {
-        return Ok(false);
-    }
-    let mut probe = ids.clone();
-    probe.push(0);
-    let reused = st.prepare(&probe)?;
-    let chunk = st.model.prefill_chunk().min(8).max(1);
-    for ch in ids[reused.min(ids.len())..].chunks(chunk) {
-        if PRIME_STOP.load(Ordering::Relaxed) {
+    exclusive(|claimed: &[usize]| -> Result<bool, String> {
+        let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = g.as_mut() else { return Ok(false) };
+        let Some(b) = st.pick(&ids, claimed) else { return Ok(false) };
+        st.select(b);
+        st.touch(b);
+        if st.has_base(&ids) || PRIME_STOP.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        st.feed(ch, false, PREFILL_SWAPS_PER_TOKEN * ch.len())?;
-    }
-    st.mark_base()?;
-    Ok(true)
+        let mut probe = ids.clone();
+        probe.push(0);
+        let reused = st.prepare(&probe)?;
+        let chunk = st.model.prefill_chunk().min(8).max(1);
+        for ch in ids[reused.min(ids.len())..].chunks(chunk) {
+            if PRIME_STOP.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            st.feed(ch, false, PREFILL_SWAPS_PER_TOKEN * ch.len())?;
+        }
+        st.mark_base()?;
+        Ok(true)
+    })
 }
 
 pub fn generate(engine: Arc<Engine>, id: String, messages: Vec<ChatMessage>, params: GenParams, cancel: Arc<AtomicBool>) {
@@ -976,33 +1469,38 @@ pub fn pc_prime(engine: &Engine, key: &str, notes: Vec<ChatMessage>, effort: Eff
     };
     let n = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let ids = &a[..n];    let stop = || PRIME_STOP.load(Ordering::SeqCst) || PRIME_SEQ.load(Ordering::SeqCst) != seq;
-    let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(st) = g.as_mut() else { return Ok((0, 0)) };
-    if stop() {
-        return Ok((0, n));
-    }
-    let mut probe = ids.to_vec();
-    probe.push(0);
-    let start = st.prepare(&probe)?;
-    let chunk = st.model.prefill_chunk();
-    let mut at = start;
-    for (end, is_base) in [(base.min(n), true), (n, false)] {
-        while at < end {
-            if stop() {
-                return Ok((at - start, n));
+    exclusive(|claimed: &[usize]| -> Result<(usize, usize), String> {
+        let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = g.as_mut() else { return Ok((0, 0)) };
+        if stop() {
+            return Ok((0, n));
+        }
+        let Some(b) = st.pick(ids, claimed) else { return Ok((0, n)) };
+        st.select(b);
+        st.touch(b);
+        let mut probe = ids.to_vec();
+        probe.push(0);
+        let start = st.prepare(&probe)?;
+        let chunk = st.model.prefill_chunk();
+        let mut at = start;
+        for (end, is_base) in [(base.min(n), true), (n, false)] {
+            while at < end {
+                if stop() {
+                    return Ok((at - start, n));
+                }
+                let to = (at + chunk).min(end);
+                st.feed(&ids[at..to], false, PREFILL_SWAPS_PER_TOKEN * (to - at))?;
+                at = to;
             }
-            let to = (at + chunk).min(end);
-            st.feed(&ids[at..to], false, PREFILL_SWAPS_PER_TOKEN * (to - at))?;
-            at = to;
+            if is_base && start < end {
+                st.mark_base()?;
+            }
         }
-        if is_base && start < end {
-            st.mark_base()?;
+        if start <= base {
+            st.mark()?;
         }
-    }
-    if start <= base {
-        st.mark()?;
-    }
-    Ok((n - start, n))
+        Ok((n - start, n))
+    })
 }
 
 fn claims_done(text: &str) -> bool {

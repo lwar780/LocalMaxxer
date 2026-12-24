@@ -2,6 +2,8 @@ use crate::json::Json;
 use crate::os;
 use ash::vk;
 use std::ffi::CStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::Instant;
 
 #[derive(Clone, Default)]
@@ -261,6 +263,87 @@ pub fn process_vram_usage(gpu_index: usize) -> Option<u64> {
         .filter(|&i| mem.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
         .max_by_key(|&i| mem.memory_heaps[i].size)?;
     Some(budget.heap_usage[heap])
+}
+
+// Compute-queue activity and model-swap counters, read by `status()` for the UI.
+// Process-wide and monotonic: reading never resets anything, so the stderr
+// `take_stats` lines keep their existing behavior.
+static COMPUTE_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_SUBMITS: AtomicU64 = AtomicU64::new(0);
+static LAST_COMPUTE_END_MS: AtomicU64 = AtomicU64::new(0);
+static SWAP_HITS: AtomicU64 = AtomicU64::new(0);
+static SWAP_MISSES: AtomicU64 = AtomicU64::new(0);
+static SWAPS: AtomicU64 = AtomicU64::new(0);
+
+// "Active" stays true this long after the last compute submit ends, so a
+// UI poll every couple of seconds still sees short bursts.
+const ACTIVE_WINDOW_MS: u64 = 1500;
+
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn epoch() -> Instant {
+    *EPOCH
+}
+
+/// Hold one of these across a compute submit and its fence wait.
+pub struct ComputeBusy(());
+
+pub fn compute_busy() -> ComputeBusy {
+    COMPUTE_INFLIGHT.fetch_add(1, Ordering::SeqCst);
+    COMPUTE_SUBMITS.fetch_add(1, Ordering::SeqCst);
+    ComputeBusy(())
+}
+
+impl Drop for ComputeBusy {
+    fn drop(&mut self) {
+        LAST_COMPUTE_END_MS.store(epoch().elapsed().as_millis() as u64, Ordering::SeqCst);
+        COMPUTE_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Add cumulative model-swap deltas. Call where the cache hit/miss/swap counters are incremented.
+pub fn note_swaps(hits: u64, misses: u64, swaps: u64) {
+    SWAP_HITS.fetch_add(hits, Ordering::SeqCst);
+    SWAP_MISSES.fetch_add(misses, Ordering::SeqCst);
+    SWAPS.fetch_add(swaps, Ordering::SeqCst);
+}
+
+#[derive(Clone, Default)]
+pub struct GpuStatus {
+    pub active: bool,
+    pub inflight: u64,
+    pub submits: u64,
+    pub idle_ms: Option<u64>,
+    pub gpu_name: Option<String>,
+    pub vram_used_bytes: Option<u64>,
+    pub vram_total_bytes: Option<u64>,
+    pub swap_hits: u64,
+    pub swap_misses: u64,
+    pub swaps: u64,
+}
+
+/// Snapshot for the UI. `gpu` is the primary device; VRAM usage is read from it.
+pub fn status(gpu: Option<&GpuInfo>) -> GpuStatus {
+    let inflight = COMPUTE_INFLIGHT.load(Ordering::SeqCst);
+    let submits = COMPUTE_SUBMITS.load(Ordering::SeqCst);
+    let now_ms = epoch().elapsed().as_millis() as u64;
+    let idle_ms = match submits {
+        0 => None,
+        _ if inflight > 0 => Some(0),
+        _ => Some(now_ms.saturating_sub(LAST_COMPUTE_END_MS.load(Ordering::SeqCst))),
+    };
+    GpuStatus {
+        active: inflight > 0 || idle_ms.is_some_and(|ms| ms < ACTIVE_WINDOW_MS),
+        inflight,
+        submits,
+        idle_ms,
+        gpu_name: gpu.map(|g| g.name.clone()),
+        vram_used_bytes: gpu.and_then(|g| process_vram_usage(g.index)),
+        vram_total_bytes: gpu.map(|g| g.vram_bytes),
+        swap_hits: SWAP_HITS.load(Ordering::SeqCst),
+        swap_misses: SWAP_MISSES.load(Ordering::SeqCst),
+        swaps: SWAPS.load(Ordering::SeqCst),
+    }
 }
 
 pub fn probe() -> Result<Vec<GpuInfo>, String> {

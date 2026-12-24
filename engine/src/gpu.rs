@@ -599,15 +599,16 @@ impl Gpu {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
+        let busy = crate::hw::gpu::compute_busy();
         unsafe {
             self.dev.end_command_buffer(self.cmd).map_err(|e| e.to_string())?;
             let cbs = [self.cmd];
             let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
             self.dev.queue_submit(self.queue, &si, self.fence).map_err(|e| e.to_string())?;
         }
-        self.t_submit += t0.elapsed().as_secs_f64();
         self.recording = false;
         self.pending = true;
+        drop(busy);
         Ok(())
     }
 

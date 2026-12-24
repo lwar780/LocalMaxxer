@@ -6,8 +6,16 @@ publish = false
 authors = ["LocalMaxxer contributors"]
 description = "LocalMaxxer inference engine (Phase 0: hardware probe, benchmarks, IPC, simulated stream)"
 
+[features]
+# Off by default. Enables the cuBLAS prefill path in src/cuda.rs.
+cuda = ["dep:cudarc"]
+
 [dependencies]
 ash = { version = "=0.38.0", default-features = false, features = ["std"] }
+# Optional, pulled in only by the `cuda` feature.
+# cuda-12090: bind to CUDA 12.9. CUDA 13.x dropped sm_61 (Pascal); do not bump while sm_61 is supported.
+# dynamic-loading: libcuda/libcublas are dlopen'ed at runtime, so no CUDA toolkit is needed to build.
+cudarc = { version = "=0.19.10", optional = true, default-features = false, features = ["std", "driver", "cublas", "dynamic-loading", "cuda-12090"] }
 
 [profile.release]
 opt-level = 3

@@ -16,11 +16,13 @@ function titlebar(): HTMLElement {
   let offline = false;
   let image = false;
   let imaging = false;
+  let gpu: { active: boolean; gpu_name: string | null; vram_used_mb: number | null; swaps: number; swap_hits: number; swap_misses: number } | null = null;
   const pcIc = pcMark(18);
   pcIc.classList.add('dim');
   const pcBtn = h('button', { class: 'tb-btn tb-pc', type: 'button', 'data-tip': 'PC Maxxer (Voice): talk, and Qwen 4 uses your computer', 'aria-label': 'PC Maxxer (Voice)', onclick: () => window.dispatchEvent(new CustomEvent('lmx:pcvoice')) });
   const dot = h('span', { class: 'status-dot' });
   const label = h('span', { class: 'tb-label' }, 'No model loaded');
+  const gpuTag = h('span', { class: 'tb-gpu', style: { fontSize: '11px', opacity: '0.75', marginLeft: '6px', whiteSpace: 'nowrap' } });
 
   const nameOf = (id: string | null) => {
     const plan = store.load<Plan | null>('plan', null);
@@ -33,8 +35,11 @@ function titlebar(): HTMLElement {
     pill.classList.toggle('bad', offline);
     pill.classList.toggle('busy', busy || imaging);
     label.textContent = offline ? 'Engine offline' : imaging ? 'Making an image…' : busy ? 'Loading…' : loaded ? `${withBits(nameOf(loaded), variant)} loaded` : image ? 'Qwen-Image-2.1 loaded' : 'No model loaded';
+    gpuTag.textContent = gpu && !offline ? `GPU ${gpu.active ? 'busy' : 'idle'}${gpu.vram_used_mb == null ? '' : ` · VRAM ${(gpu.vram_used_mb / 1024).toFixed(1)} GB`}` : '';
+    gpuTag.title = gpu ? `${gpu.gpu_name ?? 'GPU'}: compute queue ${gpu.active ? 'active' : 'idle'}. Model swaps ${gpu.swaps} (cache hits ${gpu.swap_hits}, misses ${gpu.swap_misses}).` : '';
   };
   on((m) => {
+    if (m.type === 'gpu_status') gpu = m;
     if (m.type === 'hello') offline = false;
     if (m.type === 'engine_status') offline = !m.running;
     if (m.type === 'model_state') {
@@ -58,6 +63,14 @@ function titlebar(): HTMLElement {
     if (m.type === 'error') busy = false;
     render();
   });
+
+  // GPU badge polls `gpu_status`, routed in engine/src/main.rs via ipc::gpu_status.
+  const GPU_STATUS_ENABLED = true;
+  if (GPU_STATUS_ENABLED) {
+    setInterval(() => {
+      if (!offline) void send({ type: 'gpu_status' });
+    }, 2000);
+  }
   window.lmx.status().then((s) => {
     if (s && !s.running && s.error) {
       offline = true;
@@ -74,7 +87,7 @@ function titlebar(): HTMLElement {
         openMenu();
       }
     },
-  }, dot, label, h('span', { class: 'tb-chev' }, icon('chevron', 12)));
+  }, dot, label, gpuTag, h('span', { class: 'tb-chev' }, icon('chevron', 12)));
 
   const themeBtn = h('button', { class: 'tb-btn', type: 'button' }) as HTMLButtonElement;
   const renderTheme = () => {

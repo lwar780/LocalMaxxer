@@ -1,4 +1,5 @@
 mod catalog;
+mod cuda;
 mod desktop;
 mod turbo;
 mod turbodata;
@@ -13,6 +14,7 @@ mod ipc;
 mod iqgrid;
 mod json;
 mod kernels;
+mod local_models;
 mod model;
 mod pool;
 mod quant;
@@ -199,6 +201,13 @@ fn handle(msg: Json, state: &Shared) {
             let downloaded: Vec<Json> = catalog::MODELS.iter().filter(|m| runtime::find_model_file(m.id).is_some()).map(|m| Json::from(m.id)).collect();
             ipc::send(&hello().set("id", id.as_deref()).set("downloaded", downloaded));
             ipc::send(&model_state(&lock(state), "status"));
+        }
+
+        "gpu_status" => {
+            let st = lock(state);
+            let gpu = st.hw.as_ref().and_then(|h| h.primary_gpu());
+            let gs = hw::gpu::status(gpu);
+            ipc::send(&ipc::gpu_status(&gs).set("id", id.as_deref()));
         }
 
         "probe" => {

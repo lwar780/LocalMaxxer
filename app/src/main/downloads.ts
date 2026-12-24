@@ -474,3 +474,100 @@ export class Downloads extends EventEmitter {
     });
   }
 }
+
+/** One file entry in a downloader `manifest.json` (`{ repo, revision, files: [{ file, bytes, sha256 }] }`). */
+export interface LocalManifestFile {
+  file: string;
+  bytes: number;
+  sha256?: string;
+}
+
+export interface LocalManifest {
+  repo?: string;
+  revision?: string;
+  files: LocalManifestFile[];
+}
+
+/** A variant found on disk at `<modelsDir>/<model>/<dir>/manifest.json`, plus shard verification. */
+export interface LocalVariantDisk {
+  model: string;
+  id: string;
+  dir: string;
+  files: LocalManifestFile[];
+  /** Shards absent from the directory. */
+  missing: string[];
+  /** Shards whose on-disk size differs from the manifest (truncated or wrong). */
+  sizeMismatch: string[];
+  ok: boolean;
+}
+
+/** Parse and shape-check a manifest.json. Returns null when the shape does not match. */
+export function parseLocalManifest(raw: string): LocalManifest | null {
+  try {
+    const m = JSON.parse(raw.replace(/^\uFEFF/, '')) as LocalManifest;
+    if (!m || !Array.isArray(m.files) || m.files.length === 0) return null;
+    const ok = m.files.every((f) => f && typeof f.file === 'string' && f.file.length > 0 && f.file !== '.' && f.file !== '..' && !/[\\/\0]/.test(f.file) && typeof f.bytes === 'number' && Number.isInteger(f.bytes) && f.bytes >= 0 && (f.sha256 === undefined || /^[0-9a-fA-F]{64}$/.test(f.sha256)));
+    return ok ? m : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Check shard presence and sizes for one variant directory against its manifest entries. Sync, no hashing. */
+export function verifyShards(dir: string, files: LocalManifestFile[]): { missing: string[]; sizeMismatch: string[]; ok: boolean } {
+  const missing: string[] = [];
+  const sizeMismatch: string[] = [];
+  for (const f of files) {
+    const p = path.join(dir, f.file);
+    let actual: number;
+    try {
+      const st = fs.statSync(p);
+      if (!st.isFile()) {
+        missing.push(f.file);
+        continue;
+      }
+      actual = st.size;
+    } catch {
+      missing.push(f.file);
+      continue;
+    }
+    if (actual !== f.bytes) sizeMismatch.push(f.file);
+  }
+  return { missing, sizeMismatch, ok: missing.length === 0 && sizeMismatch.length === 0 };
+}
+
+/**
+ * Discover local variant manifests under `modelsDir` (`<model>/<dir>/manifest.json`) and verify
+ * their shards. Unreadable or mis-shaped manifests are skipped. Existing exports are unchanged.
+ */
+export function discoverLocalVariants(modelsDir: string): LocalVariantDisk[] {
+  const out: LocalVariantDisk[] = [];
+  let models: fs.Dirent[];
+  try {
+    models = fs.readdirSync(modelsDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const model of models.filter((d) => d.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
+    const modelPath = path.join(modelsDir, model.name);
+    let dirs: fs.Dirent[];
+    try {
+      dirs = fs.readdirSync(modelPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const v of dirs.filter((d) => d.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
+      const dir = path.join(modelPath, v.name);
+      let m: LocalManifest | null = null;
+      try {
+        m = parseLocalManifest(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+      } catch {
+        m = null;
+      }
+      if (!m) continue;
+      const check = verifyShards(dir, m.files);
+      out.push({ model: model.name, id: v.name, dir, files: m.files, ...check });
+    }
+  }
+  return out;
+}

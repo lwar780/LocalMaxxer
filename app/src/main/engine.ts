@@ -2,6 +2,7 @@ import { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { LogRing, EngineErrorRecord, DiagnosticBundle, LogEntry, buildBundle, toJsonSafe } from './diagnostics';
 
 const MAX_FRAME = 16 * 1024 * 1024;
 
@@ -48,9 +49,40 @@ export class EngineProcess extends EventEmitter {
   private unit: string | null = null;
   private heard = false;
   private plain = false;
+  private readonly ring = new LogRing();
+  private lastHelloMsg: unknown | null = null;
+  private lastErr: EngineErrorRecord | null = null;
 
   constructor(public readonly exe: string, private readonly env: Record<string, string> = {}) {
     super();
+    this.on('status', (s: { running: boolean; error: string | null }) => {
+      if (!s.error) return;
+      this.lastErr = { t: new Date().toISOString(), message: s.error };
+      this.ring.push('status', s.error);
+    });
+  }
+
+  /** Snapshot of the recent engine stderr/stdout/status lines (oldest first, max 500). */
+  getLogs(): LogEntry[] {
+    return this.ring.snapshot();
+  }
+
+  getLastError(): EngineErrorRecord | null {
+    return this.lastErr ? { ...this.lastErr } : null;
+  }
+
+  getLastHello(): unknown | null {
+    return toJsonSafe(this.lastHelloMsg);
+  }
+
+  /** JSON-serializable diagnostics bundle; `extra` holds caller config/catalog/probe metadata. */
+  buildDiagnosticBundle(extra: Record<string, unknown> = {}): DiagnosticBundle {
+    return buildBundle({ lastHello: this.lastHelloMsg, lastError: this.getLastError(), logs: this.getLogs() }, extra);
+  }
+
+  private log(source: 'stderr' | 'stdout' | 'engine', line: string): void {
+    this.ring.push(source, line);
+    this.emit('log', line);
   }
 
   get running(): boolean {
@@ -82,13 +114,17 @@ export class EngineProcess extends EventEmitter {
     this.child = child;
     this.buf = Buffer.alloc(0);
     child.stdout.on('data', (d: Buffer) => this.onData(d));
-    child.stderr.on('data', (d: Buffer) => this.emit('log', d.toString('utf8').trimEnd()));
+    child.stderr.on('data', (d: Buffer) => {
+      const text = d.toString('utf8').trimEnd();
+      this.ring.pushChunk('stderr', text);
+      this.emit('log', text);
+    });
     child.on('error', (err) => this.emit('status', { running: false, error: String(err) }));
     child.on('exit', (code) => {
       this.child = null;
       if (this.unit && !this.heard && !this.stopping) {
         this.plain = true;
-        this.emit('log', 'could not start the engine through systemd; starting it directly');
+        this.log('engine', 'could not start the engine through systemd; starting it directly');
       }
       this.emit('status', { running: false, error: this.stopping ? null : `Engine exited (code ${code})` });
       if (!this.stopping && this.restarts < 5) {
@@ -104,7 +140,7 @@ export class EngineProcess extends EventEmitter {
     while (this.buf.length >= 4) {
       const n = this.buf.readUInt32LE(0);
       if (n > MAX_FRAME) {
-        this.emit('log', 'engine sent an oversized frame; restarting it');
+        this.log('stdout', 'engine sent an oversized frame; restarting it');
         this.halt();
         return;
       }
@@ -112,11 +148,20 @@ export class EngineProcess extends EventEmitter {
       this.heard = true;
       const body = this.buf.subarray(4, 4 + n).toString('utf8');
       this.buf = this.buf.subarray(4 + n);
+      let msg: unknown;
       try {
-        this.emit('message', JSON.parse(body));
+        msg = JSON.parse(body);
       } catch {
-        this.emit('log', 'engine sent invalid JSON');
+        this.log('stdout', 'engine sent invalid JSON');
+        continue;
       }
+      const type = (msg as { type?: unknown } | null)?.type;
+      if (type === 'hello') this.lastHelloMsg = toJsonSafe(msg);
+      if (type === 'error') {
+        this.lastErr = { t: new Date().toISOString(), message: String((msg as { message?: unknown }).message ?? 'error') };
+        this.ring.push('stdout', `error: ${this.lastErr.message}`);
+      }
+      this.emit('message', msg);
     }
   }
 

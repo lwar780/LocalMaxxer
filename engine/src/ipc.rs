@@ -1,3 +1,4 @@
+use crate::hw::gpu::GpuStatus;
 use crate::json::{self, Json};
 use std::io::{self, Read, Write};
 use std::sync::Mutex;
@@ -38,4 +39,22 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Json>> {
 
 pub fn log(level: &str, msg: impl AsRef<str>) {
     eprintln!("[{level}] {}", msg.as_ref());
+}
+
+/// `gpu_status` reply: compute-queue activity, VRAM use, and model swap counters.
+/// The caller adds `id` the same way it does for the other replies.
+pub fn gpu_status(s: &GpuStatus) -> Json {
+    let mb = |b: u64| b as f64 / 1048576.0;
+    Json::obj()
+        .set("type", "gpu_status")
+        .set("active", s.active)
+        .set("inflight", s.inflight)
+        .set("submits", s.submits)
+        .set("idle_ms", s.idle_ms)
+        .set("gpu_name", s.gpu_name.clone())
+        .set("vram_used_mb", s.vram_used_bytes.map(mb))
+        .set("vram_total_mb", s.vram_total_bytes.map(mb))
+        .set("swap_hits", s.swap_hits)
+        .set("swap_misses", s.swap_misses)
+        .set("swaps", s.swaps)
 }
