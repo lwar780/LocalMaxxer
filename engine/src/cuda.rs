@@ -939,3 +939,219 @@ mod dll_discovery_tests {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Resident expert cache: a bounded GPU-memory pool of expert weight blobs.
+// ---------------------------------------------------------------------------
+
+/// Default device-memory budget for the resident expert pool (MiB).
+pub const RESIDENT_DEFAULT_MB: u64 = 1536;
+
+/// Opaque device pointer (CUdeviceptr) to a resident expert blob. Valid only until the
+/// blob is evicted; the pool may evict on any later [`resident_get_or_copy`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevicePtr(pub u64);
+
+impl DevicePtr {
+    /// Raw CUdeviceptr value.
+    pub fn as_raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// Byte budget from `LMX_CUDA_RESIDENT_MB` (default [`RESIDENT_DEFAULT_MB`]).
+pub fn resident_budget_bytes() -> u64 {
+    let mb = std::env::var("LMX_CUDA_RESIDENT_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(RESIDENT_DEFAULT_MB);
+    mb.saturating_mul(1 << 20)
+}
+
+/// Bounded LRU bookkeeping, independent of CUDA so it can be unit-tested on any host.
+/// Values are dropped (freeing device memory) when evicted.
+pub(crate) struct LruPool<V> {
+    cap: u64,
+    used: u64,
+    tick: u64,
+    map: std::collections::HashMap<(u32, u32), LruSlot<V>>,
+    hits: u64,
+    misses: u64,
+}
+
+struct LruSlot<V> {
+    val: V,
+    bytes: u64,
+    last: u64,
+}
+
+impl<V> LruPool<V> {
+    pub(crate) fn new(cap: u64) -> Self {
+        Self { cap, used: 0, tick: 0, map: Default::default(), hits: 0, misses: 0 }
+    }
+
+    /// Returns the cached value for `key`, or runs `make` (after evicting least-recently-used
+    /// entries until `bytes` fits) and caches its result. `Ok(None)` when `bytes` alone
+    /// exceeds the whole capacity, so it can never be resident.
+    pub(crate) fn get_or_insert<E>(
+        &mut self,
+        key: (u32, u32),
+        bytes: u64,
+        make: impl FnOnce() -> Result<V, E>,
+    ) -> Result<Option<&V>, E> {
+        self.tick += 1;
+        let now = self.tick;
+        if let Some(slot) = self.map.get_mut(&key) {
+            slot.last = now;
+            self.hits += 1;
+        } else {
+            if bytes > self.cap {
+                return Ok(None);
+            }
+            while self.used + bytes > self.cap {
+                let victim = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, s)| s.last)
+                    .map(|(k, _)| *k)
+                    .expect("used > 0 implies a resident entry");
+                if let Some(slot) = self.map.remove(&victim) {
+                    self.used -= slot.bytes;
+                }
+            }
+            let val = make()?;
+            self.misses += 1;
+            self.used += bytes;
+            self.map.insert(key, LruSlot { val, bytes, last: now });
+        }
+        Ok(self.map.get(&key).map(|s| &s.val))
+    }
+
+    pub(crate) fn used(&self) -> u64 {
+        self.used
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(crate) fn hits_misses(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+}
+
+#[cfg(feature = "cuda")]
+static RESIDENT: LazyLock<Mutex<LruPool<cudarc::driver::safe::CudaSlice<u8>>>> =
+    LazyLock::new(|| {
+        let cap = resident_budget_bytes();
+        crate::diaglog::log(
+            "info",
+            "cuda_resident",
+            format!("pool budget {} MiB (LMX_CUDA_RESIDENT_MB)", cap >> 20),
+            crate::json::Json::Null,
+        );
+        Mutex::new(LruPool::new(cap))
+    });
+
+/// Returns the device pointer of the expert blob `key`, uploading `bytes` on a miss (evicting
+/// least-recently-used blobs to make room). `None` when the CUDA build is off, no usable GPU
+/// is present, the upload fails, or the blob is larger than the whole pool.
+#[cfg(feature = "cuda")]
+pub fn resident_get_or_copy(key: (u32, u32), bytes: &[u8]) -> Option<DevicePtr> {
+    use cudarc::driver::safe::DevicePtr as _;
+    let gemm = shared().ok()?;
+    let mut pool = RESIDENT.lock().unwrap_or_else(|e| e.into_inner());
+    let n = bytes.len() as u64;
+    let res = pool.get_or_insert(key, n, || {
+        let stream = gemm
+            .lock()
+            .map_err(|_| CudaError::Driver("cuBLAS handle mutex poisoned".to_string()))?
+            .stream
+            .clone();
+        stream.clone_htod(bytes).map_err(drv)
+    });
+    match res {
+        Ok(Some(slot)) => {
+            let stream = gemm.lock().ok()?.stream.clone();
+            let (ptr, _sync) = slot.device_ptr(&stream);
+            Some(DevicePtr(ptr))
+        }
+        Ok(None) => {
+            crate::diaglog::log(
+                "warn",
+                "cuda_resident",
+                format!("blob {}:{} ({} bytes) exceeds resident pool; not cached", key.0, key.1, n),
+                crate::json::Json::Null,
+            );
+            None
+        }
+        Err(e) => {
+            crate::diaglog::log(
+                "warn",
+                "cuda_resident",
+                format!("upload {}:{} failed: {e}", key.0, key.1),
+                crate::json::Json::Null,
+            );
+            None
+        }
+    }
+}
+
+/// Stub when built without the `cuda` feature: never resident.
+#[cfg(not(feature = "cuda"))]
+pub fn resident_get_or_copy(key: (u32, u32), bytes: &[u8]) -> Option<DevicePtr> {
+    let _ = (key, bytes);
+    None
+}
+
+/// `(hits, misses)` of the resident pool since process start. `(0, 0)` when not built with `cuda`.
+#[cfg(feature = "cuda")]
+pub fn stats() -> (u64, u64) {
+    RESIDENT.lock().unwrap_or_else(|e| e.into_inner()).hits_misses()
+}
+
+/// Stub when built without the `cuda` feature.
+#[cfg(not(feature = "cuda"))]
+pub fn stats() -> (u64, u64) {
+    (0, 0)
+}
+
+#[cfg(test)]
+mod resident_tests {
+    use super::LruPool;
+
+    #[test]
+    fn evicts_least_recently_used() {
+        let mut p: LruPool<u32> = LruPool::new(30);
+        let ok = |v: u32| move || Ok::<_, ()>(v);
+        p.get_or_insert((0, 1), 10, ok(1)).unwrap();
+        p.get_or_insert((0, 2), 10, ok(2)).unwrap();
+        p.get_or_insert((0, 3), 10, ok(3)).unwrap();
+        // Touch 1 so 2 becomes the LRU victim.
+        assert_eq!(p.get_or_insert((0, 1), 10, ok(9)).unwrap(), Some(&1));
+        // Inserting 4 must evict 2 only.
+        p.get_or_insert((0, 4), 10, ok(4)).unwrap();
+        assert_eq!(p.len(), 3);
+        assert_eq!(p.used(), 30);
+        assert_eq!(p.hits_misses(), (1, 4));
+        assert_eq!(p.get_or_insert((0, 2), 10, ok(22)).unwrap(), Some(&22)); // miss, reloads
+        assert_eq!(p.hits_misses(), (1, 5));
+    }
+
+    #[test]
+    fn oversize_blob_is_not_cached() {
+        let mut p: LruPool<u32> = LruPool::new(8);
+        let r = p.get_or_insert((1, 1), 9, || Ok::<_, ()>(7)).unwrap();
+        assert!(r.is_none());
+        assert_eq!(p.len(), 0);
+        assert_eq!(p.used(), 0);
+    }
+
+    #[test]
+    fn failed_make_leaves_no_entry() {
+        let mut p: LruPool<u32> = LruPool::new(16);
+        assert!(p.get_or_insert((2, 2), 8, || Err::<u32, _>("boom")).is_err());
+        assert_eq!(p.len(), 0);
+        assert_eq!(p.used(), 0);
+    }
+}
