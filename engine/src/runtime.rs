@@ -726,18 +726,12 @@ fn load_vulkan(model: &Arc<model::Model>, (index, full): (usize, u64), tdir: Opt
                             active = true;
                             ipc::log("info", format!("turbo drafter loaded from {}", dir.display()))
                         }
-                        Err(e) if next.is_some() && e.contains("allocat") => {
-                            ipc::log("info", format!("turbo drafter did not fit ({e}), reloading with a smaller expert cache"));
-                            drop(g);
-                            cut = next.unwrap_or(cut);
-                            continue;
-                        }
                         Err(e) => {
-                            if e.contains("DEVICE_LOST") || e.contains("device lost") {
-                                ipc::log("warn", format!("turbo drafter attach failed with device loss ({e}); continuing without drafter"));
-                            } else {
-                                ipc::log("info", format!("turbo drafter unavailable: {e}"));
-                            }
+                            let lost = e.contains("DEVICE_LOST") || e.contains("device lost");
+                            ipc::log(
+                                "warn",
+                                format!("turbo drafter attach failed ({e}); continuing without drafter on this run{}", if lost { " [device loss]" } else { "" }),
+                            );
                         }
                     }
                 }
