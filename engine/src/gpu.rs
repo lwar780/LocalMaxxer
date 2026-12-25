@@ -70,13 +70,14 @@ pub fn shared_heap_enabled() -> bool {
     *SHARED_HEAP
 }
 
-/// Memory types that are host-visible and not device-local, as `(type index, heap index, heap bytes)`.
+/// Memory types that are host-visible, host-coherent, and not device-local, as `(type index, heap index, heap bytes)`.
 fn shared_heap_types(mem: &vk::PhysicalDeviceMemoryProperties) -> Vec<(u32, u32, u64)> {
+    let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     (0..mem.memory_type_count)
         .filter_map(|i| {
             let t = mem.memory_types[i as usize];
             let heap = mem.memory_heaps[t.heap_index as usize];
-            let shared = t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            let shared = t.property_flags.contains(want)
                 && !t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
                 && !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
             shared.then_some((i, t.heap_index, heap.size))
@@ -658,16 +659,10 @@ impl Gpu {
                 .filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED))
                 .or_else(|| find_type(&self.mem, bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD, vk::MemoryPropertyFlags::DEVICE_LOCAL).filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD)))
                 .or_else(|| find_type(&self.mem, bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
-            Mem::Shared => {
-                let candidates = shared_heap_types(&self.mem);
-                candidates
-                    .iter()
-                    .copied()
-                    .filter(|(i, _, _)| bits & (1 << i) != 0)
-                    .find(|(i, _, _)| self.mem.memory_types[*i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT))
-                    .or_else(|| candidates.into_iter().find(|(i, _, _)| bits & (1 << i) != 0))
-                    .map(|(i, _, _)| i)
-            }
+            Mem::Shared => shared_heap_types(&self.mem)
+                .into_iter()
+                .find(|(i, _, _)| bits & (1 << i) != 0)
+                .map(|(i, _, _)| i),
             Mem::Readback => find_type(&self.mem, bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
                 .filter(|&i| self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::HOST_CACHED))
                 .or_else(|| find_type(&self.mem, bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
