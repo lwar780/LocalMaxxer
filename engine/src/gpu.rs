@@ -868,7 +868,9 @@ impl Gpu {
         }
         let shared = shared_heap_enabled() && self.shared_type_index().is_some();
         if shared && self.device_pressure(size) {
-            return self.arena_alloc_shared(size, "device-local heap at high usage");
+            if let Ok(hit) = self.arena_alloc_shared(size, "device-local heap at high usage") {
+                return Ok(hit);
+            }
         }
         match self.alloc_split(Mem::Device, ARENA_CHUNK.max(size), size) {
             Ok((b, chunk)) => {
