@@ -784,9 +784,11 @@ fn effective_turbo(id: &str, requested: bool) -> bool {
         return false;
     }
     if requested {
+        diaglog::log("info", "speed", format!("turbo on for {id}: explicitly requested"), Json::Null);
         return true;
     }
     if !speed_active() {
+        diaglog::log("info", "speed", format!("turbo off for {id}: max-speed inactive (set LMX_TUNE_PRESET or LMX_MAX_SPEED=1)"), Json::Null);
         return false;
     }
     let found = drafter_dir(id).is_some();
