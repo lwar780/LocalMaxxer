@@ -146,6 +146,31 @@ fn mark_device_dead(index: usize) {
     }
 }
 
+/// Bitmask of device-local heap indices that hit `ERROR_OUT_OF_DEVICE_MEMORY` in this process.
+/// When set and `shared_heap_enabled()`, subsequent allocations on that heap skip straight to
+/// `Mem::Shared` if `device_pressure` indicates the device-local budget no longer has headroom.
+static DEVICE_OOM_HEAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn device_oom_sticky(heap: u32) -> bool {
+    heap < 64 && (DEVICE_OOM_HEAPS.load(std::sync::atomic::Ordering::Relaxed) & (1u64 << heap)) != 0
+}
+
+fn mark_device_oom_sticky(heap: u32) {
+    if heap >= 64 || !shared_heap_enabled() {
+        return;
+    }
+    let bit = 1u64 << heap;
+    let prev = DEVICE_OOM_HEAPS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+    if (prev & bit) == 0 {
+        crate::diaglog::log(
+            "info",
+            VK_ALLOC_SCOPE,
+            format!("shared_heap: device-local heap {heap} hit ERROR_OUT_OF_DEVICE_MEMORY; sticky fallback enabled for subsequent allocations on this heap"),
+            crate::json::Json::obj().set("step", "shared_heap_sticky").set("heap", heap),
+        );
+    }
+}
+
 /// Probes the largest device-local heap via VK_EXT_memory_budget and clamps the planning budget when
 /// heap usage is already high. Logs the clamp under VK_ALLOC_SCOPE.
 fn probe_device_local_budget(inst: &ash::Instance, pd: vk::PhysicalDevice, mem: &vk::PhysicalDeviceMemoryProperties, budget_ext: bool, label: &str) {
@@ -590,10 +615,39 @@ impl Gpu {
     /// (host-visible, non-device-local) allocation before marking the device DEAD (unless `LMX_SHARED_HEAP=off`).
     /// The error text always contains "allocate", which the load ladder in runtime.rs matches to retry.
     fn alloc_raw(&mut self, size: u64, kind: Mem) -> Result<Buf, String> {
+        if kind == Mem::Device && self.should_skip_device_alloc(size) {
+            return self.alloc_shared_sticky(size);
+        }
         match self.alloc_raw_inner(size, kind) {
             Ok(b) => Ok(b),
             Err((e, true)) => self.shared_fallback_or_die(size, e),
             Err((e, false)) => Err(e),
+        }
+    }
+
+    /// Allocates directly on `Mem::Shared` after a sticky device-local OOM, keeping the
+    /// per-allocation `shared_heap_fallback_ok` log without retrying the failing device-local call.
+    fn alloc_shared_sticky(&mut self, size: u64) -> Result<Buf, String> {
+        match self.alloc_raw_inner(size, Mem::Shared) {
+            Ok(b) => {
+                crate::diaglog::log(
+                    "info",
+                    VK_ALLOC_SCOPE,
+                    format!("shared_heap: fallback succeeded for {:.1} MiB ({size} B) buffer; device stays alive", size as f64 / 1048576.0),
+                    crate::json::Json::obj().set("step", "shared_heap_fallback_ok").set("requested_bytes", size).set("device_in_use_bytes", self.vram_used),
+                );
+                Ok(b)
+            }
+            Err((shared_err, _)) => {
+                mark_device_dead(usize::MAX);
+                crate::diaglog::log(
+                    "error",
+                    VK_ALLOC_SCOPE,
+                    format!("device-local allocation skipped after prior OOM at {:.1} MiB ({size} B) and shared-heap fallback failed while {} MiB reported in use — device marked DEAD", size as f64 / 1048576.0, self.vram_used as f64 / 1048576.0),
+                    crate::json::Json::obj().set("step", "shared_heap_fallback_failed").set("requested_bytes", size).set("device_in_use_bytes", self.vram_used).set("shared_error", shared_err.clone()),
+                );
+                Err(format!("cannot allocate {size} B (device-local skipped after prior OOM); shared-heap fallback also failed: {shared_err}"))
+            }
         }
     }
 
@@ -619,6 +673,9 @@ impl Gpu {
                 crate::json::Json::obj().set("step", "shared_heap_unavailable").set("requested_bytes", size).set("device_in_use_bytes", self.vram_used),
             );
             return Err(dev_err);
+        }
+        if let Some(heap) = self.device_heap_index() {
+            mark_device_oom_sticky(heap);
         }
         crate::diaglog::log(
             "warn",
@@ -794,6 +851,25 @@ impl Gpu {
         self.memory_type_for(Mem::Shared, u32::MAX)
     }
 
+    /// Heap index of the device-local (non-host-visible) memory type, if the device exposes one.
+    fn device_heap_index(&self) -> Option<u32> {
+        let ti = self.memory_type_for(Mem::Device, u32::MAX)?;
+        Some(self.mem.memory_types[ti as usize].heap_index)
+    }
+
+    /// True when a prior `ERROR_OUT_OF_DEVICE_MEMORY` on this device-local heap should skip
+    /// straight to `Mem::Shared`. Never skips when `LMX_SHARED_HEAP=off`, when no shared type
+    /// exists, or when `device_pressure(size)` shows the device-local budget still has room.
+    fn should_skip_device_alloc(&self, size: u64) -> bool {
+        if !shared_heap_enabled() || self.shared_type_index().is_none() {
+            return false;
+        }
+        let Some(heap) = self.device_heap_index() else {
+            return false;
+        };
+        device_oom_sticky(heap) && self.device_pressure(size)
+    }
+
     /// Logs the shared memory types found at init under `vulkan_alloc` / `shared_heap`.
     fn log_shared_heap_types(&self) {
         if !shared_heap_enabled() {
@@ -878,6 +954,11 @@ impl Gpu {
             Err((e, is_oom)) => {
                 let reason = format!("device-local allocation failed: {e}");
                 if shared {
+                    if is_oom {
+                        if let Some(heap) = self.device_heap_index() {
+                            mark_device_oom_sticky(heap);
+                        }
+                    }
                     crate::diaglog::log(
                         "warn",
                         VK_ALLOC_SCOPE,
