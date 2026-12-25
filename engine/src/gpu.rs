@@ -194,6 +194,10 @@ fn probe_device_local_budget(inst: &ash::Instance, pd: vk::PhysicalDevice, mem: 
     let used = budget.heap_usage[h];
     if let Some(clamped) = clamp_vram_budget(heap.size, used) {
         CLAMPED_BUDGET.store(clamped, std::sync::atomic::Ordering::Relaxed);
+        // Heap is already ~high at probe: pre-mark it sticky so allocs skip device-local
+        // entirely. The OOM-then-fallback churn under WDDM pressure can trip DEVICE_LOST,
+        // so we go straight to shared heap instead of ever touching device-local.
+        mark_device_oom_sticky(h as u32);
         crate::diaglog::log(
             "warn",
             VK_ALLOC_SCOPE,
