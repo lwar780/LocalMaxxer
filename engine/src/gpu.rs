@@ -859,15 +859,16 @@ impl Gpu {
 
     /// True when a prior `ERROR_OUT_OF_DEVICE_MEMORY` on this device-local heap should skip
     /// straight to `Mem::Shared`. Never skips when `LMX_SHARED_HEAP=off`, when no shared type
-    /// exists, or when `device_pressure(size)` shows the device-local budget still has room.
+    /// exists. Once a heap is sticky, all later device-local allocations on that heap skip it.
     fn should_skip_device_alloc(&self, size: u64) -> bool {
+        let _ = size;
         if !shared_heap_enabled() || self.shared_type_index().is_none() {
             return false;
         }
         let Some(heap) = self.device_heap_index() else {
             return false;
         };
-        device_oom_sticky(heap) && self.device_pressure(size)
+        device_oom_sticky(heap)
     }
 
     /// Logs the shared memory types found at init under `vulkan_alloc` / `shared_heap`.
