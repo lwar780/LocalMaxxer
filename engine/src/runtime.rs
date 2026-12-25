@@ -732,7 +732,13 @@ fn load_vulkan(model: &Arc<model::Model>, (index, full): (usize, u64), tdir: Opt
                             cut = next.unwrap_or(cut);
                             continue;
                         }
-                        Err(e) => ipc::log("info", format!("turbo drafter unavailable: {e}")),
+                        Err(e) => {
+                            if e.contains("DEVICE_LOST") || e.contains("device lost") {
+                                ipc::log("warn", format!("turbo drafter attach failed with device loss ({e}); continuing without drafter"));
+                            } else {
+                                ipc::log("info", format!("turbo drafter unavailable: {e}"));
+                            }
+                        }
                     }
                 }
                 if let Some(v) = read_usage(usage_path, model.cfg.n_layer, model.cfg.n_expert) {
