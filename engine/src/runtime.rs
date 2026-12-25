@@ -1854,6 +1854,9 @@ impl<'a> Job<'a> {
     /// One iteration of the token loop: a plain step, a speculative step, or a guess check.
     fn gen_step(&mut self, engine: &Engine, gpu: &mut Option<GpuState>) -> Result<Flow, String> {
         let max_tokens = self.max_tokens;
+        if self.out.n > 0 && self.out.n % 8 == 0 {
+            ipc::log("info", format!("decode heartbeat: {} tokens out (path={})", self.out.n, if gpu.is_some() { "gpu" } else { "cpu" }));
+        }
         if self.cancelled || self.out.n >= max_tokens {
             return Ok(Flow::Done);
         }
