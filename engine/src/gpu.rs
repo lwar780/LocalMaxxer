@@ -525,26 +525,26 @@ impl Gpu {
         Ok(())
     }
 
-    /// Creates one buffer and binds device memory to it. Every failing step is logged under `vulkan_alloc`
-    /// with its VkResult, allocation kind, size and heap. The error text always contains "allocate", which the
-    /// load ladder in runtime.rs matches to retry with a smaller expert cache.
-    fn alloc_raw(&mut self, size: u64, kind: Mem) -> Result<Buf, String> {
+    /// Creates one buffer and binds device memory to it, without dead-marking or falling back.
+    /// Returns `Err((msg, true))` when `vkAllocateMemory` failed with `ERROR_OUT_OF_DEVICE_MEMORY`
+    /// on a device-local allocation.
+    fn alloc_raw_inner(&mut self, size: u64, kind: Mem) -> Result<Buf, (String, bool)> {
         let host = kind != Mem::Device;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         let bci = vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buf = unsafe { self.dev.create_buffer(&bci, None) }.map_err(|e| self.alloc_fail(kind, size, "vkCreateBuffer", Some(e), None, 0))?;
+        let buf = unsafe { self.dev.create_buffer(&bci, None) }.map_err(|e| (self.alloc_fail(kind, size, "vkCreateBuffer", Some(e), None, 0), false))?;
         let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
         let Some(ti) = self.memory_type_for(kind, req.memory_type_bits) else {
             unsafe { self.dev.destroy_buffer(buf, None) };
             let msg = format!("no memory type for {size} B {} buffer (memory_type_bits {:#x})", kind.label(), req.memory_type_bits);
             crate::diaglog::log("error", VK_ALLOC_SCOPE, msg.clone(), crate::json::Json::obj().set("step", "memory type selection").set("kind", kind.label()).set("requested_bytes", size).set("memory_type_bits", req.memory_type_bits));
-            return Err(msg);
+            return Err((msg, false));
         };
         let aligned = req.size;
         let cap = vram_cap_bytes();
         if !host && cap > 0 && self.vram_used.saturating_add(aligned) > cap {
             unsafe { self.dev.destroy_buffer(buf, None) };
-            return Err(self.alloc_fail(kind, size, "LMX_VRAM_CAP_MB pre-check", None, Some(ti), aligned));
+            return Err((self.alloc_fail(kind, size, "LMX_VRAM_CAP_MB pre-check", None, Some(ti), aligned), false));
         }
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(aligned).memory_type_index(ti).push_next(&mut flags);
@@ -552,13 +552,8 @@ impl Gpu {
             Ok(m) => m,
             Err(e) => {
                 unsafe { self.dev.destroy_buffer(buf, None) };
-                if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY && !host {
-                    // WDDM advertised free VRAM proved unreliable; a real device-local OOM
-                    // means this device cannot host residency. Mark dead, skip the ladder.
-                    mark_device_dead(usize::MAX);
-                    crate::diaglog::log("error", VK_ALLOC_SCOPE, format!("device-local OOM at {:.1} MiB while {} MiB reported in use; WDDM budget unreliable — device marked DEAD, no shrink-retry", size as f64 / 1048576.0, self.vram_used as f64 / 1048576.0), crate::json::Json::Null);
-                }
-                return Err(self.alloc_fail(kind, size, "vkAllocateMemory", Some(e), Some(ti), aligned));
+                let oom = e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY && !host;
+                return Err((self.alloc_fail(kind, size, "vkAllocateMemory", Some(e), Some(ti), aligned), oom));
             }
         };
         if let Err(e) = unsafe { self.dev.bind_buffer_memory(buf, mem, 0) } {
@@ -566,7 +561,7 @@ impl Gpu {
                 self.dev.free_memory(mem, None);
                 self.dev.destroy_buffer(buf, None);
             }
-            return Err(self.alloc_fail(kind, size, "vkBindBufferMemory", Some(e), Some(ti), aligned));
+            return Err((self.alloc_fail(kind, size, "vkBindBufferMemory", Some(e), Some(ti), aligned), false));
         }
         let addr = unsafe { self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
         let ptr = if host {
@@ -577,7 +572,7 @@ impl Gpu {
                         self.dev.free_memory(mem, None);
                         self.dev.destroy_buffer(buf, None);
                     }
-                    return Err(self.alloc_fail(kind, size, "vkMapMemory", Some(e), Some(ti), aligned));
+                    return Err((self.alloc_fail(kind, size, "vkMapMemory", Some(e), Some(ti), aligned), false));
                 }
             }
         } else {
@@ -587,6 +582,70 @@ impl Gpu {
             self.vram_used += aligned;
         }
         Ok(Buf { buf, mem, addr, ptr, size })
+    }
+
+    /// Creates one buffer and binds device memory to it. Every failing step is logged under `vulkan_alloc`
+    /// with its VkResult, allocation kind, size and heap. On a device-local OOM, attempts a shared-heap
+    /// (host-visible, non-device-local) allocation before marking the device DEAD (unless `LMX_SHARED_HEAP=off`).
+    /// The error text always contains "allocate", which the load ladder in runtime.rs matches to retry.
+    fn alloc_raw(&mut self, size: u64, kind: Mem) -> Result<Buf, String> {
+        match self.alloc_raw_inner(size, kind) {
+            Ok(b) => Ok(b),
+            Err((e, true)) => self.shared_fallback_or_die(size, e),
+            Err((e, false)) => Err(e),
+        }
+    }
+
+    /// On a device-local OOM for a direct buffer allocation, try `Mem::Shared` first and only mark
+    /// the device DEAD if shared-heap fallback is disabled, unavailable, or also fails.
+    fn shared_fallback_or_die(&mut self, size: u64, dev_err: String) -> Result<Buf, String> {
+        if !shared_heap_enabled() {
+            mark_device_dead(usize::MAX);
+            crate::diaglog::log(
+                "error",
+                VK_ALLOC_SCOPE,
+                format!("device-local OOM at {:.1} MiB ({size} B) while {} MiB reported in use; shared-heap fallback disabled by {SHARED_HEAP_ENV}=off — device marked DEAD", size as f64 / 1048576.0, self.vram_used as f64 / 1048576.0),
+                crate::json::Json::obj().set("step", "shared_heap_disabled").set("requested_bytes", size).set("device_in_use_bytes", self.vram_used),
+            );
+            return Err(dev_err);
+        }
+        if self.shared_type_index().is_none() {
+            mark_device_dead(usize::MAX);
+            crate::diaglog::log(
+                "error",
+                VK_ALLOC_SCOPE,
+                format!("device-local OOM at {:.1} MiB ({size} B) while {} MiB reported in use; no host-visible non-device-local memory type — device marked DEAD", size as f64 / 1048576.0, self.vram_used as f64 / 1048576.0),
+                crate::json::Json::obj().set("step", "shared_heap_unavailable").set("requested_bytes", size).set("device_in_use_bytes", self.vram_used),
+            );
+            return Err(dev_err);
+        }
+        crate::diaglog::log(
+            "warn",
+            VK_ALLOC_SCOPE,
+            format!("shared_heap: device-local OOM at {:.1} MiB ({size} B); attempting host-visible non-device-local fallback before marking device DEAD", size as f64 / 1048576.0),
+            crate::json::Json::obj().set("step", "shared_heap_fallback").set("requested_bytes", size).set("device_in_use_bytes", self.vram_used),
+        );
+        match self.alloc_raw_inner(size, Mem::Shared) {
+            Ok(b) => {
+                crate::diaglog::log(
+                    "info",
+                    VK_ALLOC_SCOPE,
+                    format!("shared_heap: fallback succeeded for {:.1} MiB ({size} B) buffer; device stays alive", size as f64 / 1048576.0),
+                    crate::json::Json::obj().set("step", "shared_heap_fallback_ok").set("requested_bytes", size).set("device_in_use_bytes", self.vram_used),
+                );
+                Ok(b)
+            }
+            Err((shared_err, _)) => {
+                mark_device_dead(usize::MAX);
+                crate::diaglog::log(
+                    "error",
+                    VK_ALLOC_SCOPE,
+                    format!("device-local OOM at {:.1} MiB ({size} B) and shared-heap fallback failed while {} MiB reported in use — device marked DEAD", size as f64 / 1048576.0, self.vram_used as f64 / 1048576.0),
+                    crate::json::Json::obj().set("step", "shared_heap_fallback_failed").set("requested_bytes", size).set("device_in_use_bytes", self.vram_used).set("shared_error", shared_err.clone()),
+                );
+                Err(format!("{dev_err}; shared-heap fallback also failed: {shared_err}"))
+            }
+        }
     }
 
     /// Picks the memory type for an allocation kind (same preference order as before).
@@ -599,7 +658,16 @@ impl Gpu {
                 .filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED))
                 .or_else(|| find_type(&self.mem, bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD, vk::MemoryPropertyFlags::DEVICE_LOCAL).filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD)))
                 .or_else(|| find_type(&self.mem, bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
-            Mem::Shared => find_type(&self.mem, bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            Mem::Shared => {
+                let candidates = shared_heap_types(&self.mem);
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|(i, _, _)| bits & (1 << i) != 0)
+                    .find(|(i, _, _)| self.mem.memory_types[*i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT))
+                    .or_else(|| candidates.into_iter().find(|(i, _, _)| bits & (1 << i) != 0))
+                    .map(|(i, _, _)| i)
+            }
             Mem::Readback => find_type(&self.mem, bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
                 .filter(|&i| self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::HOST_CACHED))
                 .or_else(|| find_type(&self.mem, bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
@@ -642,13 +710,14 @@ impl Gpu {
         msg
     }
 
-    /// Device-local chunk allocation with halving fallback: when `want` does not fit, retry with half the size,
+    /// Chunk allocation with halving fallback: when `want` does not fit, retry with half the size,
     /// recursively, never below `floor` (the request itself, since a smaller chunk could not hold it).
-    /// Only allocation failures split; any other error is returned at once.
-    fn alloc_split(&mut self, kind: Mem, want: u64, floor: u64) -> Result<(Buf, u64), String> {
-        match self.alloc_raw(want, kind) {
+    /// Uses `alloc_raw_inner` so device-local OOMs do not dead-mark or grab oversized shared chunks
+    /// while smaller device-local chunks may still fit.
+    fn alloc_split(&mut self, kind: Mem, want: u64, floor: u64) -> Result<(Buf, u64), (String, bool)> {
+        match self.alloc_raw_inner(want, kind) {
             Ok(b) => Ok((b, want)),
-            Err(e) if want > floor && e.contains("allocate") => {
+            Err((e, _)) if want > floor && e.contains("allocate") => {
                 let next = (want / 2).max(floor);
                 crate::diaglog::log(
                     "warn",
@@ -778,7 +847,7 @@ impl Gpu {
             return Ok(hit);
         }
         let heap = self.shared_type_index().map(|t| self.mem.memory_types[t as usize].heap_index).unwrap_or(u32::MAX);
-        let (b, chunk) = self.alloc_split(Mem::Shared, ARENA_CHUNK.max(size), size)?;
+        let (b, chunk) = self.alloc_split(Mem::Shared, ARENA_CHUNK.max(size), size).map_err(|(e, _)| e)?;
         let addr = b.addr;
         let buf = b.buf;
         crate::diaglog::log(
@@ -809,8 +878,48 @@ impl Gpu {
                 self.arena.push(((self.owned.len() - 1) as u64, size, chunk));
                 Ok((addr, buf, 0))
             }
-            Err(e) if shared => self.arena_alloc_shared(size, &format!("device-local allocation failed: {e}")),
-            Err(e) => Err(e),
+            Err((e, is_oom)) => {
+                let reason = format!("device-local allocation failed: {e}");
+                if shared {
+                    crate::diaglog::log(
+                        "warn",
+                        VK_ALLOC_SCOPE,
+                        format!("shared_heap: attempting shared-heap fallback for {size} B arena request after {reason}"),
+                        crate::json::Json::obj().set("step", "shared_heap_fallback").set("requested_bytes", size).set("oom", is_oom),
+                    );
+                    match self.arena_alloc_shared(size, &reason) {
+                        Ok(hit) => Ok(hit),
+                        Err(se) => {
+                            if is_oom {
+                                mark_device_dead(usize::MAX);
+                                crate::diaglog::log(
+                                    "error",
+                                    VK_ALLOC_SCOPE,
+                                    format!("device-local OOM at {:.1} MiB ({size} B) and shared-heap fallback failed while {} MiB reported in use — device marked DEAD", size as f64 / 1048576.0, self.vram_used as f64 / 1048576.0),
+                                    crate::json::Json::obj().set("step", "shared_heap_fallback_failed").set("requested_bytes", size).set("device_in_use_bytes", self.vram_used).set("shared_error", se.clone()),
+                                );
+                            }
+                            Err(format!("{e}; shared-heap fallback also failed: {se}"))
+                        }
+                    }
+                } else {
+                    if is_oom {
+                        let skip_why = if !shared_heap_enabled() {
+                            format!("disabled by {SHARED_HEAP_ENV}=off")
+                        } else {
+                            "no host-visible non-device-local memory type".to_string()
+                        };
+                        mark_device_dead(usize::MAX);
+                        crate::diaglog::log(
+                            "error",
+                            VK_ALLOC_SCOPE,
+                            format!("device-local OOM at {:.1} MiB ({size} B) while {} MiB reported in use; shared-heap fallback unavailable ({skip_why}) — device marked DEAD", size as f64 / 1048576.0, self.vram_used as f64 / 1048576.0),
+                            crate::json::Json::obj().set("step", "shared_heap_unavailable").set("requested_bytes", size).set("device_in_use_bytes", self.vram_used).set("reason", skip_why),
+                        );
+                    }
+                    Err(e)
+                }
+            }
         }
     }
 
